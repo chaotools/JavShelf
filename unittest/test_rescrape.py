@@ -142,3 +142,85 @@ def test_crawler_circuit_breaker_and_stats(caplog):
         assert '本轮已熔断跳过' in caplog.text
     finally:
         main_mod.reset_crawler_stats()
+
+
+def test_fill_missing_fanarts(tmp_path, monkeypatch):
+    done = tmp_path / '#整理完成'
+    folder = done / '女优' / '[ABC-123] title'
+    folder.mkdir(parents=True)
+    (folder / 'movie.json').write_text(json.dumps({
+        'dvdid': 'ABC-123',
+        'preview_pics': ['https://x/0.jpg', 'https://x/1.jpg'],
+    }, ensure_ascii=False), encoding='utf-8')
+    full_dir = done / '女优' / '[DEF-456] has fanart'
+    (full_dir / 'extrafanart').mkdir(parents=True)
+    (full_dir / 'extrafanart' / '0.jpg').write_bytes(b'existing')
+    (full_dir / 'movie.json').write_text(json.dumps({
+        'dvdid': 'DEF-456',
+        'preview_pics': ['https://x/0.jpg'],
+    }), encoding='utf-8')
+
+    calls = []
+
+    def fake_download(url, dest):
+        calls.append((url, dest))
+        open(dest, 'wb').write(b'fakeimg')
+
+    monkeypatch.setattr(main_mod, 'download', fake_download)
+    monkeypatch.setattr(main_mod, 'valid_pic', lambda p: os.path.getsize(p) > 0)
+    monkeypatch.setattr(main_mod.time, 'sleep', lambda seconds: None)
+    main_mod.fill_missing_fanarts(str(done))
+    assert len(calls) == 2
+    assert (folder / 'extrafanart' / '0.jpg').read_bytes() == b'fakeimg'
+    assert (folder / 'extrafanart' / '1.jpg').read_bytes() == b'fakeimg'
+
+    # only_ids 过滤：已有效果后清掉，只补匹配的番号
+    for f in (folder / 'extrafanart').iterdir():
+        f.unlink()
+    scanner = Cfg().scanner
+    old = scanner.only_ids
+    object.__setattr__(scanner, 'only_ids', ['other-999'])
+    try:
+        calls.clear()
+        main_mod.fill_missing_fanarts(str(done))
+        assert calls == []
+    finally:
+        object.__setattr__(scanner, 'only_ids', old)
+
+
+def test_update_actor_thumbs(tmp_path):
+    root = tmp_path / '#整理完成'
+    folder = root / '女优' / '[ABC-123] title'
+    folder.mkdir(parents=True)
+    data = {
+        'dvdid': 'ABC-123',
+        'actress': ['中文名'],
+        'actress_pics': {'中文名': 'https://www.javbus.com/pics/actress/x.jpg'},
+        'sources': {
+            'javbus': {'actress_pics': {'日文名': 'https://www.javbus.com/pics/actress/x.jpg'}},
+            'jav321': {'actress_pics': {'日文名': 'https://pics.dmm.co.jp/mono/actjpgs/x.jpg'}},
+        },
+    }
+    (folder / 'movie.json').write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+    nfo = ('<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+           '<movie><title>t</title>'
+           '<actor><name>中文名</name><thumb>https://www.javbus.com/pics/actress/x.jpg</thumb></actor>'
+           '</movie>')
+    (folder / 'movie.nfo').write_text(nfo, encoding='utf-8')
+    main_mod.update_actor_thumbs(str(root))
+    updated = (folder / 'movie.nfo').read_text(encoding='utf-8')
+    assert 'https://pics.dmm.co.jp/mono/actjpgs/x.jpg' in updated
+    assert 'javbus.com/pics/actress' not in updated
+
+
+def test_info_summary_prefers_dmm_actress_pics():
+    movie = Movie('ABC-123')
+    bus = MovieInfo(movie)
+    bus.title = '标题'
+    bus.cover = 'https://example.com/cover.jpg'
+    bus.actress = ['日文名']
+    bus.actress_pics = {'日文名': 'https://www.javbus.com/pics/actress/x.jpg'}
+    dmm = MovieInfo(movie)
+    dmm.actress_pics = {'日文名': 'https://pics.dmm.co.jp/mono/actjpgs/x.jpg'}
+    assert main_mod.info_summary(movie, {'javbus': bus, 'jav321': dmm})
+    assert movie.info.actress_pics['日文名'] == 'https://pics.dmm.co.jp/mono/actjpgs/x.jpg'

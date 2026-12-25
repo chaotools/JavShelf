@@ -5,6 +5,7 @@ import json
 import time
 import logging
 from PIL import Image
+from lxml import etree
 from pydantic import ValidationError
 from pydantic_extra_types.pendulum_dt import Duration
 import requests
@@ -278,6 +279,9 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
     if 'javdb' in all_info and all_info['javdb'].preview_pics:
         final_info.preview_pics = all_info['javdb'].preview_pics
 
+    # 演员头像优先使用 jav321 的 DMM 图片（Jellyfin 可经代理直接下载，javbus 图片无 Referer 会 403）
+    if 'jav321' in all_info and all_info['jav321'].actress_pics:
+        final_info.actress_pics = dict(all_info['jav321'].actress_pics)
     ########## 移除所有抓取器数据中，标题尾部的女优名 ##########
     if Cfg().summarizer.title.remove_trailing_actor_name:
         for name, data in all_info.items():
@@ -305,6 +309,17 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
                 if (current is None) and (incoming is not None):
                     setattr(final_info, attr, incoming)
                     absorbed.append(attr)
+            elif attr == 'actress_pics':
+                if incoming:
+                    current_pics = dict(getattr(final_info, attr) or {})
+                    added = False
+                    for k, v in incoming.items():
+                        if v and k not in current_pics:
+                            current_pics[k] = v
+                            added = True
+                    if added:
+                        setattr(final_info, attr, current_pics)
+                        absorbed.append(attr)
             else:
                 if (not current) and (incoming):
                     setattr(final_info, attr, incoming)
@@ -587,6 +602,190 @@ def normalize_in_place_folder(movie: Movie):
         pass
 
 
+def _actor_thumb_map_from_json(data):
+    """根据 movie.json 构建 演员名 -> DMM 头像链接 的映射"""
+    src = data.get('sources') or {}
+    dmm = dict((src.get('jav321') or {}).get('actress_pics') or {})
+    for name, url in (data.get('actress_pics') or {}).items():
+        if isinstance(url, str) and 'pics.dmm.co.jp' in url and name not in dmm:
+            dmm[name] = url
+    if not dmm:
+        return {}
+    url_to_name = {}
+    for site_data in src.values():
+        if not isinstance(site_data, dict):
+            continue
+        pics = site_data.get('actress_pics')
+        if isinstance(pics, dict):
+            for name, url in pics.items():
+                if url:
+                    url_to_name.setdefault(url, name)
+    result = dict(dmm)
+    # 通过最终 actress_pics 里的中文名 -> 旧头像 URL -> 原始日文名 -> DMM 链接
+    for cn_name, url in (data.get('actress_pics') or {}).items():
+        if cn_name in result:
+            continue
+        jp_name = url_to_name.get(url)
+        if jp_name and jp_name in dmm:
+            result[cn_name] = dmm[jp_name]
+    return result
+
+
+def _update_actor_thumbs_in_nfo(nfo_file, thumb_map):
+    tree = etree.parse(nfo_file)
+    root = tree.getroot()
+    changed = False
+    for actor in root.findall('actor'):
+        name_el = actor.find('name')
+        if name_el is None or not (name_el.text or '').strip():
+            continue
+        dmm = thumb_map.get(name_el.text.strip())
+        if not dmm:
+            continue
+        thumb_el = actor.find('thumb')
+        if thumb_el is None:
+            thumb_el = etree.SubElement(actor, 'thumb')
+            thumb_el.text = dmm
+            changed = True
+        elif (thumb_el.text or '').strip() != dmm:
+            thumb_el.text = dmm
+            changed = True
+    if not changed:
+        return False
+    out = etree.tostring(root, encoding='unicode', pretty_print=True,
+                         doctype='<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>')
+    with open(nfo_file, 'wt', encoding='utf-8') as f:
+        f.write(out)
+    return True
+
+
+def update_actor_thumbs(root: str):
+    """仅更新已有 NFO 里的演员头像链接为 DMM 链接（读取 movie.json，不重新刮削）"""
+    only_ids = {i.strip().upper() for i in Cfg().scanner.only_ids if isinstance(i, str) and i.strip()}
+    tasks = []
+    skipped = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        if 'movie.json' not in filenames or 'movie.nfo' not in filenames:
+            continue
+        try:
+            with open(os.path.join(dirpath, 'movie.json'), encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning(f'读取 movie.json 失败: {dirpath}: {e}')
+            continue
+        thumb_map = _actor_thumb_map_from_json(data)
+        if not thumb_map:
+            skipped += 1
+            continue
+        matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
+        folder_id = matched.group(1) if matched else None
+        id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
+        if folder_id:
+            id_candidates.add(folder_id.upper())
+        if only_ids and not (id_candidates & only_ids):
+            continue
+        movie_id = data.get('dvdid') or data.get('cid') or folder_id or os.path.basename(dirpath)
+        tasks.append((movie_id, dirpath, os.path.join(dirpath, 'movie.nfo'), thumb_map))
+    if skipped:
+        logger.info(f'有 {skipped} 部影片没有可用的 DMM 演员头像链接，已跳过')
+    logger.info(f'更新演员头像链接：共 {len(tasks)} 部影片')
+    success = 0
+    failed = 0
+    for movie_id, folder, nfo_file, thumb_map in tasks:
+        try:
+            if _update_actor_thumbs_in_nfo(nfo_file, thumb_map):
+                logger.info(f'整理完成，相关文件已保存到: {folder}\n')
+            else:
+                logger.info(f'整理完成，头像链接已是最新: {folder}\n')
+            success += 1
+        except Exception as e:
+            failed += 1
+            logger.error(f'整理失败 [{movie_id}]: {e}')
+    logger.info(f'整理结束: 成功 {success} 部, 失败 {failed} 部')
+
+
+def fill_missing_fanarts(root: str):
+    """只补缺失剧照：扫描已有 movie.json 的影片文件夹，只为缺少 extrafanart 的影片下载剧照"""
+    interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
+    only_ids = {i.strip().upper() for i in Cfg().scanner.only_ids if isinstance(i, str) and i.strip()}
+    tasks = []
+    skipped_no_urls = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        if 'movie.json' not in filenames:
+            continue
+        fanart_dir = os.path.join(dirpath, 'extrafanart')
+        if os.path.isdir(fanart_dir):
+            if any(f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')) for f in os.listdir(fanart_dir)):
+                continue
+        try:
+            with open(os.path.join(dirpath, 'movie.json'), encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning(f'读取 movie.json 失败: {dirpath}: {e}')
+            continue
+        pics = data.get('preview_pics') or []
+        if not pics:
+            skipped_no_urls += 1
+            continue
+        matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
+        folder_id = matched.group(1) if matched else None
+        id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
+        if folder_id:
+            id_candidates.add(folder_id.upper())
+        if only_ids and not (id_candidates & only_ids):
+            continue
+        movie_id = data.get('dvdid') or data.get('cid') or folder_id or os.path.basename(dirpath)
+        tasks.append((movie_id, dirpath, pics))
+    if skipped_no_urls:
+        logger.warning(f'有 {skipped_no_urls} 部影片没有可用的剧照链接，已跳过')
+    logger.info(f'补缺失剧照：共 {len(tasks)} 部缺少剧照的影片')
+    if not tasks:
+        logger.info('整理结束: 成功 0 部, 失败 0 部')
+        return
+
+    def fill_one(task):
+        movie_id, folder, pics = task
+        target_dir = os.path.join(folder, 'extrafanart')
+        os.makedirs(target_dir, exist_ok=True)
+        ok_any = False
+        for i, pic_url in enumerate(pics):
+            ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
+            dest = os.path.join(target_dir, f'{i}{ext}')
+            try:
+                download(pic_url, dest)
+                if valid_pic(dest):
+                    ok_any = True
+                else:
+                    logger.warning(f'下载剧照{i}: {pic_url}失败（图片无效）')
+            except Exception as e:
+                logger.warning(f'下载剧照{i}: {pic_url}失败: {e}')
+            if interval > 0:
+                time.sleep(interval)
+        if not ok_any:
+            try:
+                if not os.listdir(target_dir):
+                    os.rmdir(target_dir)
+            except OSError:
+                pass
+            raise Exception('所有剧照下载均失败')
+
+    workers = max(1, min(int(Cfg().other.workers), len(tasks)))
+    success = 0
+    failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_to_task = {executor.submit(fill_one, t): t for t in tasks}
+        for future in as_completed(future_to_task):
+            movie_id, folder, _ = future_to_task[future]
+            try:
+                future.result()
+                success += 1
+                logger.info(f'整理完成，相关文件已保存到: {folder}\n')
+            except Exception as e:
+                failed += 1
+                logger.error(f'整理失败 [{movie_id}]: {e}')
+    logger.info(f'整理结束: 成功 {success} 部, 失败 {failed} 部')
+
+
 def RunNormalMode(all_movies):
     """普通整理模式（按 other.workers 配置并发处理多部影片）"""
     def process_movie(movie: Movie) -> Movie:
@@ -800,6 +999,14 @@ def entry():
     logger.debug(version_info.center(60, '='))
     root = get_scan_dir(Cfg().scanner.input_directory)
     error_exit(root, '未选择要扫描的文件夹')
+    if Cfg().other.update_actor_thumbs:
+        os.chdir(root)
+        update_actor_thumbs(root)
+        sys.exit(0)
+    if Cfg().summarizer.extra_fanarts.only_missing:
+        os.chdir(root)
+        fill_missing_fanarts(root)
+        sys.exit(0)
     # 导入抓取器，必须在chdir之前
     import_crawlers()
     os.chdir(root)

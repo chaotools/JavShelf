@@ -127,6 +127,24 @@ class MainWindow(QMainWindow):
         opts_row.addWidget(self.workers_spin)
         opts_row.addStretch(1)
         form.addRow('选项：', opts_row)
+
+        fanart_row = QHBoxLayout()
+        self.fanart_check = QCheckBox('下载剧照（extrafanart）')
+        self.fanart_check.setChecked(False)
+        self.fill_fanarts_check = QCheckBox('仅补缺失剧照（不重刮，只补缺剧照的影片）')
+        self.fill_fanarts_check.toggled.connect(self._on_fill_only_toggled)
+        fanart_row.addWidget(self.fanart_check)
+        fanart_row.addSpacing(16)
+        fanart_row.addWidget(self.fill_fanarts_check)
+        fanart_row.addStretch(1)
+        form.addRow('剧照：', fanart_row)
+
+        tool_row = QHBoxLayout()
+        self.update_thumbs_check = QCheckBox('仅更新演员头像链接（不重刮，只改 movie.nfo）')
+        self.update_thumbs_check.toggled.connect(self._on_update_thumbs_toggled)
+        tool_row.addWidget(self.update_thumbs_check)
+        tool_row.addStretch(1)
+        form.addRow('维护：', tool_row)
         root.addLayout(form)
 
         self.mode_hint = QLabel('')
@@ -190,14 +208,50 @@ class MainWindow(QMainWindow):
         default_dir = Path(r'E:\01_FC2')
         if default_dir.is_dir():
             self.folder_edit.setText(str(default_dir))
+        try:
+            base_cfg = yaml.safe_load((self.app_dir / 'config.yml').read_text(encoding='utf-8')) or {}
+            enabled = bool(base_cfg.get('summarizer', {}).get('extra_fanarts', {}).get('enabled', False))
+            self.fanart_check.setChecked(enabled)
+        except Exception:
+            pass
         self._update_mode_hint()
         self._update_retry_button()
 
+    def _sync_tool_controls(self):
+        fill = self.fill_fanarts_check.isChecked()
+        thumbs = self.update_thumbs_check.isChecked()
+        self.mode_combo.setEnabled(not fill and not thumbs)
+        self.translate_check.setEnabled(not fill and not thumbs)
+        self.fanart_check.setEnabled(not fill and not thumbs)
+        self.fill_fanarts_check.setEnabled(not thumbs)
+        self.update_thumbs_check.setEnabled(not fill)
+        if fill:
+            self.fanart_check.setChecked(True)
+        self._update_mode_hint()
+
+    def _on_fill_only_toggled(self, checked):
+        if checked:
+            self.update_thumbs_check.blockSignals(True)
+            self.update_thumbs_check.setChecked(False)
+            self.update_thumbs_check.blockSignals(False)
+        self._sync_tool_controls()
+
+    def _on_update_thumbs_toggled(self, checked):
+        if checked:
+            self.fill_fanarts_check.blockSignals(True)
+            self.fill_fanarts_check.setChecked(False)
+            self.fill_fanarts_check.blockSignals(False)
+        self._sync_tool_controls()
+
     def _update_mode_hint(self):
-        if self.mode_combo.currentIndex() == 0:
+        if self.update_thumbs_check.isChecked():
+            self.mode_hint.setText('仅更新演员头像链接：读取已有 movie.json 里的 jav321/DMM 演员头像地址，只改写 movie.nfo 的 <actor><thumb> 链接（不重爬、不翻译、不动封面/标题/分类/视频）；跑完在 Jellyfin 刷新元数据即可。')
+        elif self.fill_fanarts_check.isChecked():
+            self.mode_hint.setText('仅补缺失剧照：只扫描已有 movie.json 且还没有 extrafanart 的影片，按其中保存的剧照链接补下剧照（不重刮、不翻译、不改 NFO/封面）；支持递归扫描大文件夹下的 #整理完成。')
+        elif self.mode_combo.currentIndex() == 0:
             self.mode_hint.setText('整理新影片：扫描所选文件夹，抓取、翻译并移动到其下的“#整理完成”目录（已含 NFO 的目录会跳过）。')
         else:
-            self.mode_hint.setText('重新刮削已整理：全面重刮所选“#整理完成”里所有影片（不跳过同番号多版本），按中文标题更新文件夹名与封面/海报/剧照/NFO（不移动视频）；若选择的是库根目录会自动进入其“#整理完成”。')
+            self.mode_hint.setText('重新刮削已整理：全面重刮所选“#整理完成”里所有影片（不跳过同番号多版本），按中文标题更新文件夹名与封面/海报/NFO（不移动视频）；剧照是否下载看上方勾选。若选择的是库根目录会自动进入其“#整理完成”。')
 
     def _on_browse(self):
         start_dir = self.folder_edit.text().strip() or str(Path.home())
@@ -213,26 +267,34 @@ class MainWindow(QMainWindow):
         if not folder or not Path(folder).is_dir():
             QMessageBox.warning(self, '提示', '请选择一个存在的文件夹')
             return
-        self._start_run(folder, self.mode_combo.currentIndex() == 1)
+        self._start_run(folder, self.mode_combo.currentIndex() == 1,
+                        fill_only=self.fill_fanarts_check.isChecked(),
+                        update_thumbs=self.update_thumbs_check.isChecked())
 
-    def _start_run(self, folder: str, rescan: bool, only_ids=None):
+    def _start_run(self, folder: str, rescan: bool, only_ids=None, fill_only=False, update_thumbs=False):
         if self.state != 'idle':
             return
         input_dir = Path(folder)
-        if rescan:
+        if rescan or fill_only or update_thumbs:
             sub = input_dir / '#整理完成'
             if sub.is_dir():
                 input_dir = sub
         try:
-            self.cfg_path = self._prepare_config(input_dir, rescan, only_ids)
+            self.cfg_path = self._prepare_config(input_dir, rescan, only_ids, fill_only, update_thumbs)
         except Exception as e:
             QMessageBox.critical(self, '错误', f'生成配置失败：{e}')
             return
 
         self.failed = []
         self.failed_items = []
+        if update_thumbs:
+            mode = 'update_thumbs'
+        elif fill_only:
+            mode = 'fill_fanarts'
+        else:
+            mode = 'rescan' if rescan else 'normal'
         self.last_run = {
-            'mode': 'rescan' if rescan else 'normal',
+            'mode': mode,
             'folder': folder,
             'input_dir': str(input_dir),
         }
@@ -253,10 +315,17 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(True)
         self.retry_btn.setEnabled(False)
         self._append_log('开始任务：' + str(input_dir))
+        if fill_only:
+            self._append_log('模式：仅补缺失剧照（不重刮）')
+        if update_thumbs:
+            self._append_log('模式：仅更新演员头像链接（不重刮）')
         if only_ids:
             self._append_log('仅重试上次失败项：' + ', '.join(str(i) for i in only_ids))
 
-        if self.translate_check.isChecked():
+        if fill_only or update_thumbs:
+            self.service_label.setText('翻译服务：无需')
+            self._launch_job()
+        elif self.translate_check.isChecked():
             if _server_healthy():
                 self.service_started = False
                 self.service_label.setText('翻译服务：运行中')
@@ -278,7 +347,7 @@ class MainWindow(QMainWindow):
             self.service_label.setText('翻译服务：未启用')
             self._launch_job()
 
-    def _prepare_config(self, input_dir: Path, rescan: bool, only_ids=None) -> Path:
+    def _prepare_config(self, input_dir: Path, rescan: bool, only_ids=None, fill_only=False, update_thumbs=False) -> Path:
         base = self.app_dir / 'config.yml'
         if not base.exists():
             raise FileNotFoundError(f'找不到配置文件: {base}')
@@ -287,14 +356,16 @@ class MainWindow(QMainWindow):
         cfg['scanner']['manual'] = False
         cfg['scanner']['only_ids'] = list(only_ids or [])
         cfg['other']['workers'] = int(self.workers_spin.value())
+        cfg['other']['update_actor_thumbs'] = bool(update_thumbs)
         if rescan:
             cfg['scanner']['skip_nfo_dir'] = False
             cfg['summarizer']['move_files'] = False
         else:
             cfg['summarizer']['move_files'] = True
-        cfg['summarizer']['extra_fanarts']['enabled'] = True
+        cfg['summarizer']['extra_fanarts']['enabled'] = bool(self.fanart_check.isChecked()) or fill_only
+        cfg['summarizer']['extra_fanarts']['only_missing'] = bool(fill_only)
         cfg['summarizer']['extra_fanarts']['scrap_interval'] = 'PT0.2S'
-        if self.translate_check.isChecked():
+        if self.translate_check.isChecked() and not fill_only and not update_thumbs:
             cfg['translator']['engine'] = {
                 'name': 'sakura',
                 'url': 'http://127.0.0.1:8080/v1/chat/completions',
@@ -439,6 +510,22 @@ class MainWindow(QMainWindow):
             self.progress.setValue(0)
             self.progress.setFormat('%v / %m 部')
             self.status_label.setText(f'共识别 {self.total} 部影片，正在整理…')
+        m = re.search(r'补缺失剧照：共 (\d+) 部', line)
+        if m:
+            self.total = int(m.group(1))
+            self.done = 0
+            self.progress.setRange(0, max(self.total, 1))
+            self.progress.setValue(0)
+            self.progress.setFormat('%v / %m 部')
+            self.status_label.setText(f'共 {self.total} 部缺少剧照，正在补下…')
+        m = re.search(r'更新演员头像链接：共 (\d+) 部', line)
+        if m:
+            self.total = int(m.group(1))
+            self.done = 0
+            self.progress.setRange(0, max(self.total, 1))
+            self.progress.setValue(0)
+            self.progress.setFormat('%v / %m 部')
+            self.status_label.setText(f'共 {self.total} 部影片待更新演员头像链接…')
         if 'main INFO: 整理完成' in line or 'main INFO: 刮削完成' in line:
             self.done += 1
             self._update_progress()
@@ -510,10 +597,20 @@ class MainWindow(QMainWindow):
         if not folder or not Path(folder).is_dir():
             QMessageBox.warning(self, '提示', f'上次的影片文件夹不存在：{folder}')
             return
-        rescan = data.get('mode') == 'rescan'
+        mode = (data or {}).get('mode')
+        rescan = mode == 'rescan'
+        fill_only = mode == 'fill_fanarts'
+        update_thumbs = mode == 'update_thumbs'
+        self.update_thumbs_check.blockSignals(True)
+        self.update_thumbs_check.setChecked(update_thumbs)
+        self.update_thumbs_check.blockSignals(False)
+        self.fill_fanarts_check.blockSignals(True)
+        self.fill_fanarts_check.setChecked(fill_only)
+        self.fill_fanarts_check.blockSignals(False)
+        self._sync_tool_controls()
         self.folder_edit.setText(folder)
         self.mode_combo.setCurrentIndex(1 if rescan else 0)
-        self._start_run(folder, rescan, ids)
+        self._start_run(folder, rescan, ids, fill_only, update_thumbs)
 
     def _on_job_finished(self, code):
         self.timer.stop()

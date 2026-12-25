@@ -145,6 +145,7 @@ class NFOSummarize(BaseConfig):
 class ExtraFanartSummarize(BaseConfig):
     enabled: bool
     scrap_interval: Duration
+    only_missing: bool = False
 
 class SlimefaceEngine(BaseConfig):
     name: Literal['slimeface']
@@ -223,6 +224,7 @@ class Other(BaseConfig):
     check_update: bool
     auto_update: bool
     workers: PositiveInt = 3
+    update_actor_thumbs: bool = False
 
 def get_config_source():
     parser = ArgumentParser(prog='JavSP', description='汇总多站点数据的AV元数据刮削器', formatter_class=RawTextHelpFormatter)
