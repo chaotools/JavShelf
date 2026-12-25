@@ -37,7 +37,7 @@ def pytest_generate_tests(metafunc):
         target_crawler = metafunc.config.getoption("--only")
         for file in data_files:
             basename = os.path.basename(file)
-            match = re.match(r"([-\w]+) \((\w+)\)", basename, re.I)
+            match = re.match(r"([-\w]+)\s+\((\w+)\)", basename, re.I)
             if match:
                 avid, scraper = match.groups()
                 name = f'{avid}: {scraper}'

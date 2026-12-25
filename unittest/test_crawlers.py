@@ -47,8 +47,10 @@ def compare(avid, scraper, file):
     else:
         parse_data = getattr(mod, 'parse_data')
 
+    parsed = False
     try:
         parse_data(online)
+        parsed = True
     except SiteBlocked as e:
         logger.warning(e)
         return
@@ -95,8 +97,8 @@ def compare(avid, scraper, file):
             else:
                 assert v == local_vars.get(k, None)
     except AssertionError:
-        # 仅在显式指定环境变量时更新测试数据，避免本地跑测试时无意中掩盖回归
-        if os.getenv('JAVSP_UPDATE_FIXTURES') == '1':
+        # 仅在抓取成功且显式指定环境变量时更新测试数据，避免失败时把样本覆盖成空数据
+        if parsed and os.getenv('JAVSP_UPDATE_FIXTURES') == '1':
             online.dump(file)
             logger.warning(f"已更新测试数据: {file}")
         raise

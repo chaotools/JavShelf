@@ -12,10 +12,6 @@ from javsp.datatype import MovieInfo, GenreMap
 from javsp.chromium import get_browsers_cookies
 
 
-# 初始化Request实例。使用scraper绕过CloudFlare后，需要指定网页语言，否则可能会返回其他语言网页，影响解析
-request = Request(use_scraper=True)
-request.headers['Accept-Language'] = 'zh-CN,zh;q=0.9,zh-TW;q=0.8,en-US;q=0.7,en;q=0.6,ja;q=0.5'
-
 logger = logging.getLogger(__name__)
 genre_map = GenreMap('data/genre_javdb.csv')
 permanent_url = 'https://javdb.com'
@@ -25,14 +21,32 @@ else:
     base_url = str(Cfg().network.proxy_free[CrawlerID.javdb])
 
 
-def get_html_wrapper(url):
+def _new_request(cookies=None):
+    """创建带默认语言请求头的Request实例（新会话可避开游客访问次数限制）"""
+    req = Request(use_scraper=True)
+    req.headers['Accept-Language'] = 'zh-CN,zh;q=0.9,zh-TW;q=0.8,en-US;q=0.7,en;q=0.6,ja;q=0.5'
+    if cookies:
+        req.cookies = cookies
+    return req
+
+
+# 初始化Request实例。使用scraper绕过CloudFlare后，需要指定网页语言，否则可能会返回其他语言网页，影响解析
+request = _new_request()
+
+
+def get_html_wrapper(url, _retried=False):
     """包装外发的request请求并负责转换为可xpath的html，同时处理Cookies无效等问题"""
     global request, cookies_pool
     r = request.get(url, delay_raise=True)
     if r.status_code == 200:
         # 发生重定向可能仅仅是域名重定向，因此还要检查url以判断是否被跳转到了登录页
         if r.history and '/login' in r.url:
-            # 仅在需要时去读取Cookies
+            if not _retried:
+                # 游客会话访问达到次数限制后会被重定向到登录页，换一个新会话重试
+                logger.debug('JavDB: 当前会话访问受限，创建新会话重试')
+                request = _new_request()
+                return get_html_wrapper(url, _retried=True)
+            # 新会话仍被要求登录，再尝试读取浏览器中的登录Cookies
             if 'cookies_pool' not in globals():
                 try:
                     cookies_pool = get_browsers_cookies()
@@ -45,13 +59,12 @@ def get_html_wrapper(url):
             if len(cookies_pool) > 0:
                 item = cookies_pool.pop()
                 # 更换Cookies时需要创建新的request实例，否则cloudscraper会保留它内部第一次发起网络访问时获得的Cookies
-                request = Request(use_scraper=True)
-                request.cookies = item['cookies']
+                request = _new_request(item['cookies'])
                 cookies_source = (item['profile'], item['site'])
                 logger.debug(f'未携带有效Cookies而发生重定向，尝试更换Cookies为: {cookies_source}')
-                return get_html_wrapper(url)
+                return get_html_wrapper(url, _retried=True)
             else:
-                raise CredentialError('JavDB: 所有浏览器Cookies均已过期')
+                raise CredentialError('JavDB: 访问受限（需要登录账号或触发了游客频率限制），请稍后重试或配置浏览器Cookies')
         elif r.history and 'pay' in r.url.split('/')[-1]:
             raise SitePermissionError(f"JavDB: 此资源被限制为仅VIP可见: '{r.history[0].url}'")
         else:
