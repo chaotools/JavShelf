@@ -41,6 +41,8 @@ def parse_data(movie: MovieInfo):
     resp = request_get(url)
     if '/id.fc2.com/' in resp.url:
         raise SiteBlocked('FC2要求当前IP登录账号才可访问，请尝试更换为日本IP')
+    if '/login' in resp.url:
+        raise CredentialError('FC2: 官网要求登录账号才能查看影片，请改用其他抓取器（如javdb/avsox）')
     html = resp2html(resp)
     container = html.xpath("//div[@class='items_article_left']")
     if len(container) > 0:

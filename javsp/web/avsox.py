@@ -1,65 +1,129 @@
-"""从avsox抓取数据"""
+"""从AVSOX抓取数据（站点已改为前后端分离，使用其 JSON 接口）"""
+import re
+import json
 import logging
+import requests
 
-from javsp.web.base import get_html
+from javsp.web.base import read_proxy, headers as base_headers
 from javsp.web.exceptions import *
 from javsp.config import Cfg, CrawlerID
 from javsp.datatype import MovieInfo
 
 
 logger = logging.getLogger(__name__)
-base_url = str(Cfg().network.proxy_free[CrawlerID.avsox])
+base_url = str(Cfg().network.proxy_free[CrawlerID.avsox]).rstrip('/')
+
+_session = None
+_csrf_token = None
+
+
+def _normalize_id(avid: str) -> str:
+    """统一番号格式，例如把 FC2-PPV-718323 转换为 FC2-718323"""
+    norm = avid.strip().upper()
+    return re.sub(r'^FC2(?:[-_ ]*PPV)?[-_ ]*', 'FC2-', norm)
+
+
+def _init_session():
+    """创建会话并从首页获取 CSRF 凭据"""
+    global _session, _csrf_token
+    session = requests.Session()
+    session.headers.update(base_headers)
+    session.proxies = read_proxy()
+    resp = session.get(f'{base_url}/tw', timeout=Cfg().network.timeout.total_seconds())
+    resp.raise_for_status()
+    match = re.search(r'<meta name="csrf-token" content="([^"]+)"', resp.text)
+    if not match:
+        raise WebsiteError('AVSOX: 无法从页面获取 CSRF Token')
+    _session, _csrf_token = session, match.group(1)
+
+
+def _api_call(method: str, *args):
+    """调用站点 JSON 接口，args 按前端约定作为 JSON 数组发送"""
+    global _session, _csrf_token
+    timeout = Cfg().network.timeout.total_seconds()
+    last_err = None
+    for _ in range(2):
+        try:
+            if _session is None:
+                _init_session()
+            req_headers = {
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-CSRF-Token': _csrf_token,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json, text/plain, */*',
+                'Origin': base_url,
+                'Referer': f'{base_url}/tw',
+            }
+            resp = _session.post(f'{base_url}/javu/data/api/{method}', headers=req_headers,
+                                 data=json.dumps(list(args)), timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get('code') != 200:
+                raise WebsiteError(f"AVSOX: {method} 接口返回错误: {data.get('code')} {data.get('message')}")
+            return data.get('data')
+        except (requests.exceptions.RequestException, ValueError, WebsiteError) as e:
+            last_err = e
+            _session, _csrf_token = None, None
+    raise last_err
+
+
+def _localized(obj: dict, key: str):
+    """按中文、日文、繁体、英文的顺序取多语言字段"""
+    for lang in ('cn', 'ja', 'tw', 'en'):
+        value = obj.get(f'{key}_{lang}')
+        if value:
+            return value
+    return obj.get(key)
 
 
 def parse_data(movie: MovieInfo):
     """解析指定番号的影片数据"""
-    # avsox无法直接跳转到影片的网页，因此先搜索再从搜索结果中寻找目标网页
-    full_id = movie.dvdid
-    if full_id.startswith('FC2-'):
-        full_id = full_id.replace('FC2-', 'FC2-PPV-')
-    html = get_html(f'{base_url}tw/search/{full_id}')
-    ids = html.xpath("//div[@class='photo-info']/span/date[1]/text()")
-    urls = html.xpath("//a[contains(@class, 'movie-box')]/@href")
-    ids_lower = list(map(str.lower, ids))
-    if full_id.lower() in ids_lower:
-        url = urls[ids_lower.index(full_id.lower())]
-        url = url.replace('/tw/', '/cn/', 1)
+    target_id = _normalize_id(movie.dvdid)
+    results = _api_call('search', {'search': target_id, 'lang': 'cn'}, 60, 1) or []
+    match = None
+    for item in results:
+        if _normalize_id(item.get('movieFanHao') or '') == target_id:
+            match = item
+            break
+    if match is None:
+        raise MovieNotFoundError(__name__, movie.dvdid, [i.get('movieFanHao') for i in results])
+
+    detail = _api_call('getMovie', match['movieId'], 'cn') or {}
+    dvdid = _normalize_id(detail.get('movieFanHao') or target_id)
+    is_fc2 = dvdid.startswith('FC2-')
+
+    studio = detail.get('studio') or {}
+    studio_ja = studio.get('studioName_ja') or ''
+    studio_en = studio.get('studioName_en') or ''
+    if studio_ja and studio_en and studio_ja != studio_en:
+        producer = f'{studio_ja}( {studio_en} )'
     else:
-        raise MovieNotFoundError(__name__, movie.dvdid, ids)
+        producer = _localized(studio, 'studioName')
+    series_obj = detail.get('series') or {}
+    series_name = _localized(series_obj, 'seriesName')
 
-    # 提取影片信息
-    html = get_html(url)
-    container = html.xpath("/html/body/div[@class='container']")[0]
-    title = container.xpath("h3/text()")[0]
-    cover = container.xpath("//a[@class='bigImage']/@href")[0]
-    info = container.xpath("div/div[@class='col-md-3 info']")[0]
-    dvdid = info.xpath("p/span[@style]/text()")[0]
-    publish_date = info.xpath("p/span[text()='发行时间:']")[0].tail.strip()
-    duration = info.xpath("p/span[text()='长度:']")[0].tail.replace('分钟', '').strip()
-    producer, serial = None, None
-    producer_tag = info.xpath("p[text()='制作商: ']")[0].getnext().xpath("a")
-    if producer_tag:
-        producer = producer_tag[0].text_content()
-    serial_tag = info.xpath("p[text()='系列:']")
-    if serial_tag:
-        serial = serial_tag[0].getnext().xpath("a/text()")[0]
-    genre = info.xpath("p/span[@class='genre']/a/text()")
-    actress = container.xpath("//a[@class='avatar-box']/span/text()")
+    genre = [_localized(g, 'genreName') for g in (detail.get('genre') or [])]
+    genre = [i for i in genre if i]
+    actress = [_localized(s, 'starName') for s in (detail.get('star') or [])]
+    actress = [i for i in actress if i]
+    preview_pics = detail.get('sampleLarge') or detail.get('sampleSmall') or None
 
-    movie.dvdid = dvdid.replace('FC2-PPV-', 'FC2-')
-    movie.url = url
-    movie.title = title.replace(dvdid, '').strip()
-    movie.cover = cover
-    movie.publish_date = publish_date
-    movie.duration = duration
+    movie.dvdid = dvdid
+    movie.url = f'{base_url}/tw/movies/{detail.get("movieId") or match["movieId"]}'
+    movie.title = (detail.get('title_ja') or detail.get('title') or match.get('title_ja') or '').strip()
+    movie.plot = detail.get('description_cn') or detail.get('description_tw') or detail.get('description_ja')
+    movie.cover = detail.get('posterLarge') or detail.get('posterSmall')
+    movie.publish_date = detail.get('releaseDate') or None
+    movie.duration = str(detail['length']) if detail.get('length') is not None else None
     movie.genre = genre
-    movie.actress = actress
-    if full_id.startswith('FC2-'):
-        # avsox把FC2作品的拍摄者归类到'系列'而制作商固定为'FC2-PPV'，这既不合理也与其他的站点不兼容，因此进行调整
-        movie.producer = serial
+    movie.actress = actress or []
+    movie.preview_pics = preview_pics
+    if is_fc2:
+        # FC2作品没有制作商，站点将卖家放在系列中，与其它站点保持一致归入producer
+        movie.producer = series_name
     else:
         movie.producer = producer
-        movie.serial = serial
+        movie.serial = series_name
 
 
 if __name__ == "__main__":

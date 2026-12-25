@@ -25,11 +25,10 @@ def parse_data(movie: MovieInfo):
     """
     url = f'{base_url}/{movie.dvdid}'
     resp = request_get(url, delay_raise=True)
-    # 疑似JavBus检测到类似爬虫的行为时会要求登录，不过发现目前不需要登录也可以从重定向前的网页中提取信息
-    if resp.history and resp.history[0].status_code == 302:
-        html = resp2html(resp.history[0])
-    else:
-        html = resp2html(resp)
+    # 站点未收到合适的 Accept-Language 等请求头时会302跳转到年龄验证/人机验证页
+    if 'driver-verify' in resp.url or 'Age Verification' in resp.text[:3000]:
+        raise SiteBlocked('JavBus: 触发了站点的年龄验证/人机验证，请稍后重试或更换网络')
+    html = resp2html(resp)
     # 引入登录验证后状态码不再准确，因此还要额外通过检测标题来确认是否发生了404
     page_title = html.xpath('/html/head/title/text()')
     if page_title and page_title[0].startswith('404 Page Not Found!'):
@@ -41,8 +40,10 @@ def parse_data(movie: MovieInfo):
     preview_pics = container.xpath("//div[@id='sample-waterfall']/a/@href")
     info = container.xpath("//div[@class='col-md-3 info']")[0]
     dvdid = info.xpath("p/span[text()='識別碼:']")[0].getnext().text
-    publish_date = info.xpath("p/span[text()='發行日期:']")[0].tail.strip()
-    duration = info.xpath("p/span[text()='長度:']")[0].tail.replace('分鐘', '').strip()
+    publish_tags = info.xpath("p/span[text()='發行日期:']")
+    publish_date = publish_tags[0].tail.strip() if publish_tags and publish_tags[0].tail else ''
+    duration_tags = info.xpath("p/span[text()='長度:']")
+    duration = duration_tags[0].tail.replace('分鐘', '').strip() if duration_tags and duration_tags[0].tail else ''
     director_tag = info.xpath("p/span[text()='導演:']")
     if director_tag:    # xpath没有匹配时将得到空列表
         movie.director = director_tag[0].getnext().text.strip()
@@ -88,7 +89,7 @@ def parse_data(movie: MovieInfo):
     movie.preview_pics = preview_pics
     if publish_date != '0000-00-00':    # 丢弃无效的发布日期
         movie.publish_date = publish_date
-    movie.duration = duration if int(duration) else None
+    movie.duration = duration if duration.isdigit() and int(duration) else None
     movie.genre = genre
     movie.genre_id = genre_id
     movie.actress = actress

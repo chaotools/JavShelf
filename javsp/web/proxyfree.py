@@ -39,8 +39,7 @@ def _choose_one(urls) -> str:
 
 def _get_avsox_urls() -> list:
     html = get_html('https://tellme.pw/avsox')
-    urls = html.xpath('//h4/strong/a/@href')
-    return urls
+    return html.xpath('//a[starts-with(@href, "https://avsox.")]/@href')
 
 
 def _get_javbus_urls() -> list:

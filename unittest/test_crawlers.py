@@ -95,9 +95,10 @@ def compare(avid, scraper, file):
             else:
                 assert v == local_vars.get(k, None)
     except AssertionError:
-        # 本地运行时更新已有的测试数据，方便利用版本控制系统检查差异项
-        if not os.getenv('GITHUB_ACTIONS'):
+        # 仅在显式指定环境变量时更新测试数据，避免本地跑测试时无意中掩盖回归
+        if os.getenv('JAVSP_UPDATE_FIXTURES') == '1':
             online.dump(file)
+            logger.warning(f"已更新测试数据: {file}")
         raise
     except Exception as e:
         logger.error(e)

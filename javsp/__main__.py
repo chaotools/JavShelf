@@ -26,13 +26,28 @@ from javsp.print import TqdmOut
 from javsp.cropper import Cropper, get_cropper
 
 
-# 将StreamHandler的stream修改为TqdmOut，以与Tqdm协同工作
-root_logger = logging.getLogger()
-for handler in root_logger.handlers:
-    if type(handler) == logging.StreamHandler:
-        handler.stream = TqdmOut
-
 logger = logging.getLogger('main')
+
+
+def setup_logging():
+    """配置日志：控制台输出INFO以上，JavSP.log记录DEBUG以上"""
+    root_logger = logging.getLogger()
+    if any(isinstance(h, logging.FileHandler) for h in root_logger.handlers):
+        return
+    root_logger.setLevel(logging.DEBUG)
+    console_handler = logging.StreamHandler(stream=TqdmOut)
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(logging.Formatter('%(message)s'))
+    root_logger.addHandler(console_handler)
+    try:
+        file_handler = logging.FileHandler('JavSP.log', mode='a', encoding='utf-8')
+    except OSError:
+        logger.warning('无法创建日志文件 JavSP.log，仅输出到控制台')
+        return
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(logging.Formatter(
+        '%(asctime)s %(name)s %(levelname)s: %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+    root_logger.addHandler(file_handler)
 
 
 from javsp.lib import resource_path
@@ -45,7 +60,7 @@ from javsp.web.base import download
 from javsp.web.exceptions import *
 from javsp.web.translate import translate_movie_info
 
-from javsp.config import Cfg, CrawlerID
+from javsp.config import Cfg, CrawlerID, UseJavDBCover
 from javsp.prompt import prompt
 
 actressAliasMap = {}
@@ -59,23 +74,16 @@ def resolve_alias(name):
 
 
 def import_crawlers():
-    """按配置文件的抓取器顺序将该字段转换为抓取器的函数列表"""
+    """按配置文件的抓取器顺序导入配置中指定的抓取器模块"""
     unknown_mods = []
     for _, mods in Cfg().crawler.selection.items():
-        valid_mods = []
         for name in mods:
             try:
-                # 导入fc2fan抓取器的前提: 配置了fc2fan的本地路径
-                # if name == 'fc2fan' and (not os.path.isdir(Cfg().Crawler.fc2fan_local_path)):
-                #     logger.debug('由于未配置有效的fc2fan路径，已跳过该抓取器')
-                #     continue
-                import_name = 'javsp.web.' + name
-                __import__(import_name)
-                valid_mods.append(import_name)  # 抓取器有效: 使用完整模块路径，便于程序实际使用
+                __import__('javsp.web.' + name)
             except ModuleNotFoundError:
-                unknown_mods.append(name)       # 抓取器无效: 仅使用模块名，便于显示
+                unknown_mods.append(name)
     if unknown_mods:
-        logger.warning('配置的抓取器无效: ' + ', '.join(unknown_mods))
+        logger.warning('配置的抓取器无效: ' + ', '.join(map(str, unknown_mods)))
 
 
 # 爬虫是IO密集型任务，可以通过多线程提升效率
@@ -124,10 +132,14 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
     thread_pool = []
     for mod_partial, info in all_info.items():
         mod = f"javsp.web.{mod_partial}"
-        parser = getattr(sys.modules[mod], 'parse_data')
+        mod_obj = sys.modules.get(mod)
+        if mod_obj is None or not hasattr(mod_obj, 'parse_data'):
+            logger.warning(f'抓取器模块无效或加载失败: {mod}')
+            continue
+        parser = getattr(mod_obj, 'parse_clean_data', None) or getattr(mod_obj, 'parse_data')
         # 将all_info中的info实例传递给parser，parser抓取完成后，info实例的值已经完成更新
         # TODO: 抓取器如果带有parse_data_raw，说明它已经自行进行了重试处理，此时将重试次数设置为1
-        if hasattr(sys.modules[mod], 'parse_data_raw'):
+        if hasattr(mod_obj, 'parse_data_raw'):
             th = threading.Thread(target=wrapper, name=mod, args=(parser, info, 1))
         else:
             th = threading.Thread(target=wrapper, name=mod, args=(parser, info, Cfg().network.retry))
@@ -140,21 +152,21 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         th.join(timeout=timeout)
     # 根据抓取结果更新影片类型判定
     if movie.data_src == 'cid' and movie.dvdid:
-        titles = [all_info[i].title for i in Cfg().crawler.selection[movie.data_src]]
+        cid_names = [i.value for i in Cfg().crawler.selection[movie.data_src]]
+        normal_names = [i.value for i in Cfg().crawler.selection.normal]
+        titles = [all_info[name].title for name in cid_names if name in all_info]
         if any(titles):
             movie.dvdid = None
-            all_info = {k: v for k, v in all_info.items() if k in Cfg().crawler.selection['cid']}
+            all_info = {k: v for k, v in all_info.items() if k in cid_names}
         else:
             logger.debug(f'自动更正影片数据源类型: {movie.dvdid} ({movie.cid}): normal')
             movie.data_src = 'normal'
             movie.cid = None
-            all_info = {k: v for k, v in all_info.items() if k not in Cfg().crawler.selection['cid']}
+            all_info = {k: v for k, v in all_info.items() if k in normal_names}
     # 删除抓取失败的站点对应的数据
     all_info = {k:v for k,v in all_info.items() if hasattr(v, 'success')}
     for info in all_info.values():
         del info.success
-    # 删除all_info中键名中的'web.'
-    all_info = {k[4:]:v for k,v in all_info.items()}
     return all_info
 
 
@@ -165,6 +177,9 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
     # genre
     if 'javdb' in all_info and all_info['javdb'].genre:
         final_info.genre = all_info['javdb'].genre
+    # javdb的剧照图床通常比其它站点更稳定，优先使用
+    if 'javdb' in all_info and all_info['javdb'].preview_pics:
+        final_info.preview_pics = all_info['javdb'].preview_pics
 
     ########## 移除所有抓取器数据中，标题尾部的女优名 ##########
     if Cfg().summarizer.title.remove_trailing_actor_name:
@@ -221,10 +236,12 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
     if javdb_cover is not None:
         match Cfg().crawler.use_javdb_cover:
             case UseJavDBCover.fallback:
-                covers.remove(javdb_cover)
+                if javdb_cover in covers:
+                    covers.remove(javdb_cover)
                 covers.append(javdb_cover)
             case UseJavDBCover.no:
-                covers.remove(javdb_cover)
+                if javdb_cover in covers:
+                    covers.remove(javdb_cover)
 
     setattr(final_info, 'covers', covers)
     setattr(final_info, 'big_covers', big_covers)
@@ -243,7 +260,7 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
         final_info.genre.append('无码流出/破解')
 
     # 女优别名固定
-    if Cfg().crawler.normalize_actress_name and bool(final_info.actress_pics):
+    if Cfg().crawler.normalize_actress_name and final_info.actress:
         final_info.actress = [resolve_alias(i) for i in final_info.actress]
         if final_info.actress_pics:
             final_info.actress_pics = {
@@ -431,7 +448,7 @@ def RunNormalMode(all_movies):
             raise Exception(msg + '\n')
 
     outer_bar = tqdm(all_movies, desc='整理影片', ascii=True, leave=False)
-    total_step = 6
+    total_step = 7
     if Cfg().translator.engine:
         total_step += 1
     if Cfg().summarizer.extra_fanarts.enabled:
@@ -439,6 +456,7 @@ def RunNormalMode(all_movies):
 
     return_movies = []
     for movie in outer_bar:
+        inner_bar = None
         try:
             # 初始化本次循环要整理影片任务
             filenames = [os.path.split(i)[1] for i in movie.files]
@@ -488,24 +506,24 @@ def RunNormalMode(all_movies):
                 scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
                 inner_bar.set_description('下载剧照')
                 if movie.info.preview_pics:
-                    extrafanartdir = movie.save_dir + '/extrafanart'
-                    os.mkdir(extrafanartdir)
-                    for (id, pic_url) in enumerate(movie.info.preview_pics):
-                        inner_bar.set_description(f"Downloading extrafanart {id} from url: {pic_url}")
-                                                                                                                                
-                        fanart_destination = f"{extrafanartdir}/{id}.png"
+                    extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
+                    os.makedirs(extrafanartdir, exist_ok=True)
+                    for (i, pic_url) in enumerate(movie.info.preview_pics):
+                        inner_bar.set_description(f"Downloading extrafanart {i} from url: {pic_url}")
+                        ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
+                        fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
                         try:
                             info = download(pic_url, fanart_destination)
                             if valid_pic(fanart_destination):
-                                filesize = get_fmt_size(pic_path)
-                                width, height = get_pic_size(pic_path)
+                                filesize = get_fmt_size(fanart_destination)
+                                width, height = get_pic_size(fanart_destination)
                                 elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
-                                speed = get_fmt_size(info['rate']) + '/s'
-                                logger.info(f"已下载剧照{pic_url} {id}.png: {width}x{height}, {filesize} [{elapsed}, {speed}]")
+                                speed = get_fmt_size(info['rate'] or 0) + '/s'
+                                logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
                             else:
-                                check_step(False, f"下载剧照{id}: {pic_url}失败")
-                        except:
-                            check_step(False, f"下载剧照{id}: {pic_url}失败")
+                                logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效）")
+                        except Exception as e:
+                            logger.warning(f"下载剧照{i}: {pic_url}失败: {e}")
                         time.sleep(scrape_interval)
                 check_step(True)
 
@@ -523,11 +541,14 @@ def RunNormalMode(all_movies):
             if movie != all_movies[-1] and Cfg().crawler.sleep_after_scraping > Duration(0):
                 time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
             return_movies.append(movie)
-        # except Exception as e:
-        #     logger.debug(e, exc_info=True)
-        #     logger.error(f'整理失败: {e}')
+        except Exception as e:
+            logger.debug(e, exc_info=True)
+            logger.error(f'整理失败: {e}')
         finally:
-            inner_bar.close()
+            if inner_bar is not None:
+                inner_bar.close()
+    failed_count = len(all_movies) - len(return_movies)
+    logger.info(f'整理结束: 成功 {len(return_movies)} 部, 失败 {failed_count} 部')
     return return_movies
 
 
@@ -543,7 +564,7 @@ def download_cover(covers, fanart_path, big_covers=[]):
                     filesize = get_fmt_size(pic_path)
                     width, height = get_pic_size(pic_path)
                     elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
-                    speed = get_fmt_size(info['rate']) + '/s'
+                    speed = get_fmt_size(info['rate'] or 0) + '/s'
                     logger.info(f"已下载高清封面: {width}x{height}, {filesize} [{elapsed}, {speed}]")
                     return (url, pic_path)
             except requests.exceptions.HTTPError:
@@ -585,6 +606,7 @@ def error_exit(success, err_info):
 
 
 def entry():
+    setup_logging()
     try:
         Cfg()
     except ValidationError as e:
@@ -599,10 +621,8 @@ def entry():
 
     colorama.init(autoreset=True)
 
-    # 检查更新
     version_info = 'JavSP ' + getattr(sys, 'javsp_version', '未知版本/从代码运行')
     logger.debug(version_info.center(60, '='))
-    check_update(Cfg().other.check_update, Cfg().other.auto_update)
     root = get_scan_dir(Cfg().scanner.input_directory)
     error_exit(root, '未选择要扫描的文件夹')
     # 导入抓取器，必须在chdir之前
@@ -611,15 +631,17 @@ def entry():
 
     print(f'扫描影片文件...')
     recognized = scan_movies(root)
-    movie_count = len(recognized)
-    recognize_fail = []
-    error_exit(movie_count, '未找到影片文件')
-    logger.info(f'扫描影片文件：共找到 {movie_count} 部影片')
+    failed = get_failed_when_scan()
+    movies = recognized + failed if Cfg().scanner.manual else recognized
+    if failed and not Cfg().scanner.manual:
+        logger.warning(f'有 {len(failed)} 个文件无法识别番号，已跳过')
+    error_exit(movies, '未找到影片文件')
+    logger.info(f'扫描影片文件：共识别 {len(recognized)} 部影片，{len(failed)} 个文件无法识别番号')
     if Cfg().scanner.manual:
-        reviewMovieID(recognized, root)
-    RunNormalMode(recognized + recognize_fail)
+        reviewMovieID(movies, root)
+    processed = RunNormalMode(movies)
 
-    sys.exit(0)
+    sys.exit(0 if processed else 1)
 
 if __name__ == "__main__":
     entry()

@@ -21,7 +21,10 @@ from javsp.web.exceptions import *
 __all__ = ['Request', 'get_html', 'post_html', 'request_get', 'resp2html', 'is_connectable', 'download', 'get_resp_text', 'read_proxy']
 
 
-headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36'}
+headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+}
 
 logger = logging.getLogger(__name__)
 # 删除js脚本相关的tag，避免网页检测到没有js运行环境时强行跳转，影响调试
@@ -53,21 +56,18 @@ class Request():
             self.__head = requests.head
         else:
             self.scraper = cloudscraper.create_scraper()
-            self.__get = self._scraper_monitor(self.scraper.get)
-            self.__post = self._scraper_monitor(self.scraper.post)
-            self.__head = self._scraper_monitor(self.scraper.head)
+            self.__get = self._scraper_monitor(self.scraper.get, requests.get)
+            self.__post = self._scraper_monitor(self.scraper.post, requests.post)
+            self.__head = self._scraper_monitor(self.scraper.head, requests.head)
 
-    def _scraper_monitor(self, func):
+    def _scraper_monitor(self, func, fallback):
         """监控cloudscraper的工作状态，遇到不支持的Challenge时尝试退回常规的requests请求"""
         def wrapper(*args, **kw):
             try:
                 return func(*args, **kw)
             except Exception as e:
                 logger.debug(f"无法通过CloudFlare检测: '{e}', 尝试退回常规的requests请求")
-                if func == self.scraper.get:
-                    return requests.get(*args, **kw)
-                else:
-                    return requests.post(*args, **kw)
+                return fallback(*args, **kw)
         return wrapper
 
     def get(self, url, delay_raise=False):
@@ -117,7 +117,7 @@ class DownloadProgressBar(tqdm):
 def request_get(url, cookies={}, timeout=None, delay_raise=False):
     """获取指定url的原始请求"""
     if timeout is None:
-        timeout = Cfg().network.timeout.seconds
+        timeout = Cfg().network.timeout.total_seconds()
     
     r = requests.get(url, headers=headers, proxies=read_proxy(), cookies=cookies, timeout=timeout)
     if not delay_raise:
@@ -131,7 +131,7 @@ def request_get(url, cookies={}, timeout=None, delay_raise=False):
 def request_post(url, data, cookies={}, timeout=None, delay_raise=False):
     """向指定url发送post请求"""
     if timeout is None:
-        timeout = Cfg().network.timeout.seconds
+        timeout = Cfg().network.timeout.total_seconds()
     r = requests.post(url, data=data, headers=headers, proxies=read_proxy(), cookies=cookies, timeout=timeout)
     if not delay_raise:
         r.raise_for_status()
@@ -201,7 +201,7 @@ def dump_xpath_node(node, filename=None):
 def is_connectable(url, timeout=3):
     """测试与指定url的连接"""
     try:
-        r = requests.get(url, headers=headers, timeout=timeout)
+        r = requests.get(url, headers=headers, proxies=read_proxy(), timeout=timeout)
         return True
     except requests.exceptions.RequestException as e:
         logger.debug(f"Not connectable: {url}\n" + repr(e))
@@ -209,12 +209,15 @@ def is_connectable(url, timeout=3):
 
 
 def urlretrieve(url, filename=None, reporthook=None, headers=None):
+    """使用requests实现urlretrieve"""
+    headers = headers or {}
     if "arzon" in url:
         headers["Referer"] = "https://www.arzon.jp/"
-    """使用requests实现urlretrieve"""
     # https://blog.csdn.net/qq_38282706/article/details/80253447
-    with contextlib.closing(requests.get(url, headers=headers,
-                                         proxies=read_proxy(), stream=True)) as r:
+    timeout = Cfg().network.timeout.total_seconds()
+    with contextlib.closing(requests.get(url, headers=headers, proxies=read_proxy(),
+                                         timeout=timeout, stream=True)) as r:
+        r.raise_for_status()
         header = r.headers
         with open(filename, 'wb+') as fp:
             bs = 1024
@@ -241,7 +244,7 @@ def download(url, output_path, desc=None):
         shutil.copyfile(url, output_path)
         filesize = os.path.getsize(url)
         elapsed = time.time() - start_time
-        info = {'total': filesize, 'elapsed': elapsed, 'rate': filesize/elapsed}
+        info = {'total': filesize, 'elapsed': elapsed, 'rate': filesize / elapsed if elapsed > 0 else 0}
         return info
     if not desc:
         desc = url.split('/')[-1]
@@ -252,16 +255,6 @@ def download(url, output_path, desc=None):
         urlretrieve(url, filename=output_path, reporthook=t.update_to, headers=referrer)
         info = {k: t.format_dict[k] for k in ('total', 'elapsed', 'rate')}
         return info
-
-
-def open_in_chrome(url, new=0, autoraise=True):
-    """使用指定的Chrome Profile打开url，便于调试"""
-    import subprocess
-    chrome = R'C:\Program Files\Google\Chrome\Application\chrome.exe'
-    subprocess.run(f'"{chrome}" --profile-directory="Profile 2" {url}', shell=True)
-
-import webbrowser
-webbrowser.open = open_in_chrome
 
 
 if __name__ == "__main__":

@@ -105,7 +105,12 @@ class MovieInfo:
         d['rawtitle'] = info.ori_title or d['title']
         d['actress'] = ','.join(info.actress) if info.actress else Cfg().summarizer.default.actress
         d['score'] = info.score or '0'
-        d['censor'] = Cfg().summarizer.censor_options_representation[1 if info.uncensored else 0]
+        if info.uncensored is None:
+            censor_idx = 2
+        else:
+            censor_idx = 0 if info.uncensored else 1
+        options = Cfg().summarizer.censor_options_representation
+        d['censor'] = options[censor_idx] if censor_idx < len(options) else options[-1]
         d['serial'] = info.serial or Cfg().summarizer.default.series
         d['director'] = info.director or Cfg().summarizer.default.director
         d['producer'] = info.producer or Cfg().summarizer.default.producer

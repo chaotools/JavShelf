@@ -13,7 +13,7 @@ def write_nfo(info: MovieInfo, nfo_file):
     nfo = E.movie()
     dic = info.get_info_dic()
 
-    if info.nfo_title:
+    if getattr(info, 'nfo_title', None):
         nfo.append(E.title(info.nfo_title))
     else:
         nfo.append(E.title(info.title))
@@ -60,8 +60,8 @@ def write_nfo(info: MovieInfo, nfo_file):
     # 添加自定义分类
     for genre_new in Cfg().summarizer.nfo.custom_genres_fields:
         genre.append(genre_new.format(**dic))
-    # 分类去重
-    genre = list(set(genre))
+    # 分类去重（保持原有顺序）
+    genre = list(dict.fromkeys(genre))
     # 写入genre分类：优先使用genre_norm。在Jellyfin上，只有genre可以直接跳转，tag不可以
     # 也同时写入tag。TODO: 还没有研究tag和genre在Kodi上的区别
     for i in genre:
@@ -71,8 +71,8 @@ def write_nfo(info: MovieInfo, nfo_file):
     # 添加自定义tag
     for tag_new in Cfg().summarizer.nfo.custom_tags_fields:
             tags.append(tag_new.format(**dic))
-    # 去重
-    tags = list(set(tags))
+    # 去重（保持原有顺序）
+    tags = list(dict.fromkeys(tags))
     # 写入tag
     for i in tags:
         nfo.append(E.tag(i))

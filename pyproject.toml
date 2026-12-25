@@ -32,7 +32,6 @@ slimeface = "^2024.9.27"
 
 [tool.poetry.scripts]
 javsp = "javsp.__main__:entry"
-server = "javsp.server:entry"
 
 [[tool.poetry.source]]
 name = "mirrors"

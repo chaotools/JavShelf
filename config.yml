@@ -25,10 +25,10 @@ scanner:
 network:
   # 设置代理服务器地址，支持 http, socks5/socks5h 代理，比如'http://127.0.0.1:1080'
   # null表示禁用代理
-  proxy_server: null
+  proxy_server: 'http://127.0.0.1:7890'
   # 各个站点的免代理地址。地址失效时软件会自动尝试获取新地址，你也可以手动设置
   proxy_free:
-    avsox: 'https://avsox.click'
+    avsox: 'https://avsox.shop'
     javbus: 'https://www.seedmm.help'
     javdb: 'https://javdb368.com'
     javlib: 'https://www.y78k.com'
@@ -43,7 +43,7 @@ crawler:
   # airav avsox avwiki fanza fc2 fc2fan javbus javdb javlib javmenu jav321 mgstage prestige arzon arzon_iv
   selection:
     normal: [airav, avsox, javbus, javdb, javlib, jav321, mgstage, prestige]
-    fc2: [fc2, avsox, javdb, javmenu, fc2ppvdb]
+    fc2: [avsox, javdb, javmenu, fc2]
     cid: [fanza]
     getchu: [dl_getchu]
     gyutto: [gyutto]
@@ -192,7 +192,6 @@ translator:
 other:
   # 是否在stdin/stdout进行交互
   interactive: true
-  # 是否允许检查更新。如果允许，在有新版本时会显示提示信息和新版功能
+  # 以下两项已弃用（自动更新检查已移除），保留仅为兼容旧配置文件
   check_update: true
-  # 是否允许检查到新版本时自动下载
   auto_update: false

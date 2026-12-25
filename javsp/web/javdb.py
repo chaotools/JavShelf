@@ -135,10 +135,11 @@ def parse_data(movie: MovieInfo):
 
     container = html2.xpath("/html/body/section/div/div[@class='video-detail']")[0]
     info = container.xpath("//nav[@class='panel movie-panel-info']")[0]
-    title = container.xpath("h2/strong[@class='current-title']/text()")[0]
+    title = container.xpath(".//strong[@class='current-title']/text()")[0].strip()
     show_orig_title = container.xpath("//a[contains(@class, 'meta-link') and not(contains(@style, 'display: none'))]")
-    if show_orig_title:
-        movie.ori_title = container.xpath("h2/span[@class='origin-title']/text()")[0]
+    orig_titles = container.xpath(".//span[@class='origin-title']/text()")
+    if show_orig_title and orig_titles:
+        movie.ori_title = orig_titles[0].strip()
     cover = container.xpath("//img[@class='video-cover']/@src")[0]
     preview_pics = container.xpath("//a[@class='tile-item'][@data-fancybox='gallery']/@href")
     preview_video_tag = container.xpath("//video[@id='preview-video']/source/@src")
@@ -167,10 +168,10 @@ def parse_data(movie: MovieInfo):
     if serial_tag:
         movie.serial = serial_tag[0].getnext().text_content().strip()
     score_tag = info.xpath("//span[@class='score-stars']")
-    if score_tag:
-        score_str = score_tag[0].tail
-        score = re.search(r'([\d.]+)分', score_str).group(1)
-        movie.score = "{:.2f}".format(float(score)*2)
+    if score_tag and score_tag[0].tail:
+        score_match = re.search(r'([\d.]+)分', score_tag[0].tail)
+        if score_match:
+            movie.score = "{:.2f}".format(float(score_match.group(1))*2)
     genre_tags = info.xpath("//strong[text()='類別:']/../span/a")
     genre, genre_id = [], []
     for tag in genre_tags:
@@ -179,13 +180,14 @@ def parse_data(movie: MovieInfo):
         genre_id.append(pre_id)
         # 判定影片有码/无码
         subsite = pre_id.split('?')[0]
-        movie.uncensored = {'uncensored': True, 'tags':False}.get(subsite)
-    # JavDB目前同时提供男女优信息，根据用来标识性别的符号筛选出女优
-    actors_tag = info.xpath("//strong[text()='演員:']/../span")[0]
-    all_actors = actors_tag.xpath("a/text()")
-    genders = actors_tag.xpath("strong/text()")
-    actress = [i for i in all_actors if genders[all_actors.index(i)] == '♀']
-    magnet = container.xpath("//div[@class='magnet-name column is-four-fifths']/a/@href")
+        if subsite == 'uncensored':
+            movie.uncensored = True
+        elif subsite == 'tags' and movie.uncensored is None:
+            movie.uncensored = False
+    # 女优链接带有 actor-female 类，男优没有
+    actors_tags = info.xpath("//strong[text()='演員:']/../span")
+    actress = actors_tags[0].xpath("a[contains(@class, 'actor-female')]/text()") if actors_tags else []
+    magnet = container.xpath("//div[@class='magnet-name']/a/@href")
 
     movie.dvdid = dvdid
     movie.url = new_url.replace(base_url, permanent_url)
