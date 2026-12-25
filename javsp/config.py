@@ -191,6 +191,11 @@ class OpenAITranslateEngine(BaseConfig):
     api_key: str
     model: str
 
+class SakuraTranslateEngine(BaseConfig):
+    name: Literal['sakura']
+    url: Url
+    model: str
+
 class GoogleTranslateEngine(BaseConfig):
     name: Literal['google']
 
@@ -199,12 +204,14 @@ TranslateEngine: TypeAlias = Union[
         BingTranslateEngine,
         ClaudeTranslateEngine,
         OpenAITranslateEngine,
+        SakuraTranslateEngine,
         GoogleTranslateEngine,
         None]
 
 class TranslateField(BaseConfig):
     title: bool
     plot: bool
+    actress: bool = False
 
 class Translator(BaseConfig):
     engine: TranslateEngine = Field(..., discriminator='name')
@@ -214,6 +221,7 @@ class Other(BaseConfig):
     interactive: bool
     check_update: bool
     auto_update: bool
+    workers: PositiveInt = 3
 
 def get_config_source():
     parser = ArgumentParser(prog='JavSP', description='汇总多站点数据的AV元数据刮削器', formatter_class=RawTextHelpFormatter)

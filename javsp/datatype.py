@@ -207,7 +207,11 @@ class Movie:
         self.new_paths = new_paths
         if len(os.listdir(dir)) == 0:
             #如果移动文件后目录为空则删除该目录
-            os.rmdir(dir)
+            try:
+                os.rmdir(dir)
+            except OSError:
+                # 多线程并发整理时，其他线程可能已删除该空目录
+                pass
 
 
 class GenreMap(dict):

@@ -1,0 +1,497 @@
+"""JavSP 最小可用版图形界面
+
+界面只负责收集参数、启动/停止命令行版 JavSP.exe、读取 JavSP.log 展示进度与失败列表，
+核心刮削逻辑仍由 javsp.__main__ 完成。
+"""
+import os
+import re
+import sys
+import time
+import tempfile
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import yaml
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox, QSpinBox,
+    QProgressBar, QPlainTextEdit, QListWidget, QMessageBox, QFileDialog,
+    QGroupBox,
+)
+
+
+def _app_dir() -> Path:
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    env = os.environ.get('JAVSP_GUI_APP_DIR')
+    if env:
+        return Path(env).resolve()
+    return Path(__file__).resolve().parent.parent
+
+
+def _local_ai_dir() -> Path:
+    candidates = [
+        _app_dir() / 'local_ai',
+        _app_dir().parent / 'local_ai',
+        Path(__file__).resolve().parent.parent / 'local_ai',
+    ]
+    for c in candidates:
+        if c.is_dir():
+            return c
+    return candidates[1]
+
+
+def _server_healthy(timeout=0.6) -> bool:
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=timeout) as resp:
+            return resp.status == 200 and b'ok' in resp.read(64)
+    except Exception:
+        return False
+
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('JavSP 刮削工具')
+        self.resize(820, 620)
+
+        self.app_dir = _app_dir()
+        self.local_ai = _local_ai_dir()
+        self.log_path = self.app_dir / 'JavSP.log'
+
+        self.proc = None
+        self.server_proc = None
+        self.service_started = False
+        self.state = 'idle'  # idle / starting_service / running
+        self.log_offset = 0
+        self.log_buffer = ''
+        self.total = 0
+        self.done = 0
+        self.failed = []
+        self.summary = ''
+        self.stop_requested = False
+        self.stop_time = 0.0
+        self.service_wait_start = 0.0
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self._on_tick)
+
+        self._build_ui()
+        self._init_defaults()
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setSpacing(10)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        folder_row = QHBoxLayout()
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setPlaceholderText('要整理的影片所在文件夹（例如 E:\\01_FC2）')
+        self.browse_btn = QPushButton('浏览...')
+        self.browse_btn.clicked.connect(self._on_browse)
+        folder_row.addWidget(self.folder_edit, 1)
+        folder_row.addWidget(self.browse_btn)
+        form.addRow('影片文件夹：', folder_row)
+
+        opts_row = QHBoxLayout()
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(['整理新影片', '重新刮削已整理'])
+        self.translate_check = QCheckBox('启用中文翻译（标题/简介/女优名）')
+        self.translate_check.setChecked(True)
+        self.workers_spin = QSpinBox()
+        self.workers_spin.setRange(1, 8)
+        self.workers_spin.setValue(3)
+        self.workers_spin.setSuffix(' 路')
+        opts_row.addWidget(QLabel('模式：'))
+        opts_row.addWidget(self.mode_combo)
+        opts_row.addSpacing(16)
+        opts_row.addWidget(self.translate_check)
+        opts_row.addSpacing(16)
+        opts_row.addWidget(QLabel('并发：'))
+        opts_row.addWidget(self.workers_spin)
+        opts_row.addStretch(1)
+        form.addRow('选项：', opts_row)
+        root.addLayout(form)
+
+        self.mode_hint = QLabel('')
+        self.mode_hint.setStyleSheet('color: #666;')
+        self.mode_hint.setWordWrap(True)
+        root.addWidget(self.mode_hint)
+        self.mode_combo.currentIndexChanged.connect(self._update_mode_hint)
+
+        btns = QHBoxLayout()
+        self.start_btn = QPushButton('开始')
+        self.start_btn.setMinimumHeight(34)
+        self.stop_btn = QPushButton('停止')
+        self.stop_btn.setMinimumHeight(34)
+        self.stop_btn.setEnabled(False)
+        self.start_btn.clicked.connect(self._on_start)
+        self.stop_btn.clicked.connect(self._on_stop)
+        self.service_label = QLabel('翻译服务：未启动')
+        self.service_label.setStyleSheet('color: #666;')
+        btns.addWidget(self.start_btn)
+        btns.addWidget(self.stop_btn)
+        btns.addSpacing(12)
+        btns.addWidget(self.service_label)
+        btns.addStretch(1)
+        root.addLayout(btns)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.setFormat('准备中…')
+        root.addWidget(self.progress)
+        self.status_label = QLabel('就绪')
+        root.addWidget(self.status_label)
+
+        fail_group = QGroupBox('失败列表（0）')
+        self.fail_group = fail_group
+        fail_layout = QVBoxLayout(fail_group)
+        self.failures_list = QListWidget()
+        self.failures_list.setMaximumHeight(90)
+        fail_layout.addWidget(self.failures_list)
+        root.addWidget(fail_group)
+
+        log_group = QGroupBox('运行日志')
+        log_layout = QVBoxLayout(log_group)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(800)
+        mono = QFont('Consolas')
+        mono.setPointSize(9)
+        self.log_view.setFont(mono)
+        log_layout.addWidget(self.log_view)
+        root.addWidget(log_group, 1)
+
+    def _init_defaults(self):
+        default_dir = Path(r'E:\01_FC2')
+        if default_dir.is_dir():
+            self.folder_edit.setText(str(default_dir))
+        self._update_mode_hint()
+
+    def _update_mode_hint(self):
+        if self.mode_combo.currentIndex() == 0:
+            self.mode_hint.setText('整理新影片：扫描所选文件夹，抓取、翻译并移动到其下的“#整理完成”目录（已含 NFO 的目录会跳过）。')
+        else:
+            self.mode_hint.setText('重新刮削已整理：原地更新所选“#整理完成”里影片的封面/海报/NFO（不移动视频、不重下剧照）；若选择的是库根目录会自动进入其“#整理完成”。')
+
+    def _on_browse(self):
+        start_dir = self.folder_edit.text().strip() or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, '选择影片文件夹', start_dir)
+        if folder:
+            self.folder_edit.setText(os.path.normpath(folder))
+
+    # ---------- 运行控制 ----------
+    def _on_start(self):
+        if self.state != 'idle':
+            return
+        folder = self.folder_edit.text().strip()
+        if not folder or not Path(folder).is_dir():
+            QMessageBox.warning(self, '提示', '请选择一个存在的文件夹')
+            return
+        rescan = self.mode_combo.currentIndex() == 1
+        input_dir = Path(folder)
+        if rescan:
+            sub = input_dir / '#整理完成'
+            if sub.is_dir():
+                input_dir = sub
+        try:
+            self.cfg_path = self._prepare_config(input_dir, rescan)
+        except Exception as e:
+            QMessageBox.critical(self, '错误', f'生成配置失败：{e}')
+            return
+
+        self.failed = []
+        self.summary = ''
+        self.total = 0
+        self.done = 0
+        self.log_buffer = ''
+        self.stop_requested = False
+        self.failures_list.clear()
+        self.fail_group.setTitle('失败列表（0）')
+        self.log_view.clear()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.setFormat('准备中…')
+        self.log_offset = self.log_path.stat().st_size if self.log_path.exists() else 0
+
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self._append_log('开始任务：' + str(input_dir))
+
+        if self.translate_check.isChecked():
+            if _server_healthy():
+                self.service_started = False
+                self.service_label.setText('翻译服务：运行中')
+                self._launch_job()
+            else:
+                if not self._start_translation_server():
+                    QMessageBox.warning(
+                        self, '翻译服务',
+                        '未找到本地翻译模型/程序（local_ai 目录），请关闭“启用中文翻译”后再试。')
+                    self._reset_idle()
+                    return
+                self.state = 'starting_service'
+                self.service_wait_start = time.time()
+                self.service_label.setText('翻译服务：启动中…')
+                self.status_label.setText('正在启动本地翻译服务（首次加载约 3~5 秒）…')
+                self._append_log('正在启动本地 Sakura 翻译服务…')
+                self.timer.start()
+        else:
+            self.service_label.setText('翻译服务：未启用')
+            self._launch_job()
+
+    def _prepare_config(self, input_dir: Path, rescan: bool) -> Path:
+        base = self.app_dir / 'config.yml'
+        if not base.exists():
+            raise FileNotFoundError(f'找不到配置文件: {base}')
+        cfg = yaml.safe_load(base.read_text(encoding='utf-8'))
+        cfg['scanner']['input_directory'] = str(input_dir)
+        cfg['scanner']['manual'] = False
+        cfg['other']['workers'] = int(self.workers_spin.value())
+        if rescan:
+            cfg['scanner']['skip_nfo_dir'] = False
+            cfg['summarizer']['move_files'] = False
+            cfg['summarizer']['extra_fanarts']['enabled'] = False
+        else:
+            cfg['summarizer']['move_files'] = True
+            cfg['summarizer']['extra_fanarts']['enabled'] = True
+            cfg['summarizer']['extra_fanarts']['scrap_interval'] = 'PT0.2S'
+        if self.translate_check.isChecked():
+            cfg['translator']['engine'] = {
+                'name': 'sakura',
+                'url': 'http://127.0.0.1:8080/v1/chat/completions',
+                'model': 'sakura-8b',
+            }
+            cfg['translator']['fields'] = {'title': True, 'plot': True, 'actress': True}
+        else:
+            cfg['translator']['engine'] = None
+        out = Path(tempfile.gettempdir()) / 'javsp_gui_config.yml'
+        out.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding='utf-8')
+        return out
+
+    def _javsp_command(self):
+        if getattr(sys, 'frozen', False):
+            exe = self.app_dir / 'JavSP.exe'
+            if not exe.exists():
+                raise FileNotFoundError(f'找不到 {exe}')
+            return [str(exe)]
+        return [sys.executable, '-m', 'javsp']
+
+    def _launch_job(self):
+        try:
+            cmd = self._javsp_command() + ['-c', str(self.cfg_path)]
+            self.proc = subprocess.Popen(
+                cmd, cwd=str(self.app_dir),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW)
+        except Exception as e:
+            QMessageBox.critical(self, '错误', f'启动 JavSP 失败：{e}')
+            self._cleanup_after_job()
+            self._reset_idle()
+            return
+        self.state = 'running'
+        self.status_label.setText('正在整理…')
+        self._append_log('JavSP 已启动 (PID %s)' % self.proc.pid)
+        self.timer.start()
+
+    def _start_translation_server(self) -> bool:
+        exe = self.local_ai / 'llama' / 'llama-server.exe'
+        model = self.local_ai / 'models' / 'sakura-8b-qwen3-v1.1-iq4xs.gguf'
+        if not exe.exists() or not model.exists():
+            return False
+        try:
+            server_log = open(self.local_ai / 'server.log', 'ab')
+            self.server_proc = subprocess.Popen(
+                [str(exe), '-m', str(model), '--host', '127.0.0.1', '--port', '8080',
+                 '-ngl', '99', '-c', '4096', '--reasoning-budget', '0', '--no-webui',
+                 '--alias', 'sakura-8b'],
+                cwd=str(exe.parent), stdout=server_log, stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW)
+            self.service_started = True
+            return True
+        except Exception as e:
+            self._append_log(f'启动翻译服务失败：{e}')
+            return False
+
+    def _stop_translation_server(self):
+        proc = self.server_proc
+        self.server_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if self.service_started:
+            self.service_started = False
+            self.service_label.setText('翻译服务：已停止')
+
+    def _on_stop(self):
+        if self.state == 'starting_service':
+            self.timer.stop()
+            self._stop_translation_server()
+            self._reset_idle()
+            self.status_label.setText('已取消')
+            return
+        if self.state == 'running' and self.proc is not None and self.proc.poll() is None:
+            self.stop_requested = True
+            self.stop_time = time.time()
+            self.status_label.setText('正在停止…')
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+    def _on_tick(self):
+        if self.state == 'starting_service':
+            if _server_healthy():
+                self.service_label.setText('翻译服务：运行中')
+                self._append_log('翻译服务已就绪')
+                self._launch_job()
+            elif (time.time() - self.service_wait_start > 45) or (
+                    self.server_proc is not None and self.server_proc.poll() is not None):
+                self._stop_translation_server()
+                self._finish_with_error('本地翻译服务启动失败，请检查 local_ai 目录，或关闭中文翻译后重试')
+            return
+        if self.state == 'running':
+            self._read_new_log()
+            if self.stop_requested and self.proc is not None and self.proc.poll() is None:
+                if time.time() - self.stop_time > 5:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+            if self.proc is not None and self.proc.poll() is not None:
+                self._read_new_log()
+                self._on_job_finished(self.proc.returncode)
+
+    # ---------- 日志解析 ----------
+    def _append_log(self, text: str):
+        self.log_view.appendPlainText(text)
+
+    def _read_new_log(self):
+        if not self.log_path.exists():
+            return
+        try:
+            with open(self.log_path, 'rb') as f:
+                f.seek(self.log_offset)
+                data = f.read()
+                self.log_offset = f.tell()
+        except OSError:
+            return
+        if not data:
+            return
+        self.log_buffer += data.decode('utf-8', errors='replace')
+        lines = self.log_buffer.split('\n')
+        self.log_buffer = lines.pop()
+        for line in lines:
+            self._handle_log_line(line.rstrip('\r'))
+
+    def _handle_log_line(self, line: str):
+        if not line:
+            return
+        m = re.search(r'扫描影片文件：共识别 (\d+) 部影片', line)
+        if m:
+            self.total = int(m.group(1))
+            self.done = 0
+            self.progress.setRange(0, max(self.total, 1))
+            self.progress.setValue(0)
+            self.progress.setFormat('%v / %m 部')
+            self.status_label.setText(f'共识别 {self.total} 部影片，正在整理…')
+        if 'main INFO: 整理完成' in line or 'main INFO: 刮削完成' in line:
+            self.done += 1
+            self._update_progress()
+        m = re.search(r'整理失败 \[(.*?)\]: (.*)$', line)
+        if m:
+            self.done += 1
+            item = f'[{m.group(1)}] {m.group(2)}'
+            self.failed.append(item)
+            self.failures_list.addItem(item)
+            self.fail_group.setTitle(f'失败列表（{len(self.failed)}）')
+            self._update_progress()
+        m = re.search(r'整理结束: 成功 (\d+) 部, 失败 (\d+) 部', line)
+        if m:
+            self.summary = f'成功 {m.group(1)} 部，失败 {m.group(2)} 部'
+        # 只展示有用的日志行
+        if (' main ' in line or ' ERROR ' in line or ' WARNING ' in line) and 'urllib3' not in line and 'PIL.' not in line:
+            self._append_log(line)
+
+    def _update_progress(self):
+        if self.total > 0:
+            self.progress.setValue(min(self.done, self.total))
+            self.status_label.setText(f'正在整理：{min(self.done, self.total)} / {self.total} 部（失败 {len(self.failed)}）')
+        else:
+            self.status_label.setText(f'正在整理…已完成 {self.done} 部（失败 {len(self.failed)}）')
+
+    def _on_job_finished(self, code):
+        self.timer.stop()
+        self.proc = None
+        stopped = self.stop_requested
+        self.stop_requested = False
+        self._stop_translation_server()
+        self._reset_idle()
+        if self.total > 0:
+            self.progress.setValue(min(self.done, self.total))
+        if self.summary:
+            self.status_label.setText(('已停止：' if stopped else '整理完成：') + self.summary)
+        elif stopped:
+            self.status_label.setText(f'已停止：已完成 {self.done} 部，失败 {len(self.failed)} 部')
+        else:
+            self.status_label.setText(f'运行结束（退出码 {code}）：已完成 {self.done} 部，失败 {len(self.failed)} 部')
+
+    def _finish_with_error(self, msg: str):
+        self.timer.stop()
+        self._stop_translation_server()
+        self._reset_idle()
+        self.status_label.setText(msg)
+        QMessageBox.warning(self, '提示', msg)
+
+    def _cleanup_after_job(self):
+        self._stop_translation_server()
+
+    def _reset_idle(self):
+        self.state = 'idle'
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self._stop_translation_server()
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()

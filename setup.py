@@ -39,9 +39,16 @@ javsp = Executable(
     icon='./image/JavSP.ico',
 )
 
+javsp_gui = Executable(
+    './javsp/gui.py',
+    target_name='JavSP-GUI',
+    base='gui',
+    icon='./image/JavSP.ico',
+)
+
 setup(
     name='JavSP',
     options = {'build_exe': build_exe}, 
-    executables=[javsp]
+    executables=[javsp, javsp_gui]
 )
 

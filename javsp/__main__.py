@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from pydantic_extra_types.pendulum_dt import Duration
 import requests
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -436,120 +437,148 @@ def process_poster(movie: Movie):
             fanart_cropped = add_label_to_poster(fanart_cropped, SUBTITLE_MARK_FILE, LabelPostion.BOTTOM_RIGHT)
         if movie.uncensored:
             fanart_cropped = add_label_to_poster(fanart_cropped, UNCENSORED_MARK_FILE, LabelPostion.BOTTOM_LEFT)
+    # 部分站点的封面虽然URL后缀是.jpg，实际是带透明通道的PNG，直接保存JPEG会报错
+    if fanart_cropped.mode != 'RGB':
+        rgba = fanart_cropped.convert('RGBA')
+        background = Image.new('RGB', rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.split()[3])
+        fanart_cropped = background
     fanart_cropped.save(movie.poster_file)
 
 def RunNormalMode(all_movies):
-    """普通整理模式"""
-    def check_step(result, msg='步骤错误'):
-        """检查一个整理步骤的结果，并负责更新tqdm的进度"""
-        if result:
-            inner_bar.update()
+    """普通整理模式（按 other.workers 配置并发处理多部影片）"""
+    def process_movie(movie: Movie) -> Movie:
+        """整理单部影片的完整流程，失败时抛出异常由调用方捕获"""
+        filenames = [os.path.split(i)[1] for i in movie.files]
+        logger.info('正在整理: ' + ', '.join(filenames))
+        all_info = parallel_crawler(movie)
+        if not all_info:
+            raise Exception(f'为其配置的{len(Cfg().crawler.selection[movie.data_src])}个抓取器均未获取到影片信息\n')
+        if not info_summary(movie, all_info):
+            raise Exception('汇总影片信息失败\n')
+        if Cfg().translator.engine:
+            translate_movie_info(movie.info)
+        generate_names(movie)
+        if not movie.save_dir:
+            raise Exception('无法按命名规则生成目标文件夹\n')
+        os.makedirs(movie.save_dir, exist_ok=True)
+
+        if Cfg().summarizer.cover.highres:
+            cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
         else:
-            raise Exception(msg + '\n')
+            cover_dl = download_cover(movie.info.covers, movie.fanart_file)
+        if not cover_dl:
+            raise Exception('下载封面图片失败\n')
+        cover, pic_path = cover_dl
+        # 确保实际下载的封面的url与即将写入到movie.info中的一致
+        if cover != movie.info.cover:
+            movie.info.cover = cover
+        # 根据实际下载的封面的格式更新fanart/poster等图片的文件名
+        if pic_path != movie.fanart_file:
+            movie.fanart_file = pic_path
+            actual_ext = os.path.splitext(pic_path)[1]
+            movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
 
-    outer_bar = tqdm(all_movies, desc='整理影片', ascii=True, leave=False)
-    total_step = 7
-    if Cfg().translator.engine:
-        total_step += 1
-    if Cfg().summarizer.extra_fanarts.enabled:
-        total_step += 1
+        process_poster(movie)
 
-    return_movies = []
-    for movie in outer_bar:
-        inner_bar = None
-        try:
-            # 初始化本次循环要整理影片任务
-            filenames = [os.path.split(i)[1] for i in movie.files]
-            logger.info('正在整理: ' + ', '.join(filenames))
-            inner_bar = tqdm(total=total_step, desc='步骤', ascii=True, leave=False)
-            # 依次执行各个步骤
-            inner_bar.set_description(f'启动并发任务')
-            all_info = parallel_crawler(movie, inner_bar)
-            msg = f'为其配置的{len(Cfg().crawler.selection[movie.data_src])}个抓取器均未获取到影片信息'
-            check_step(all_info, msg)
-
-            inner_bar.set_description('汇总数据')
-            has_required_keys = info_summary(movie, all_info)
-            check_step(has_required_keys)
-
-            if Cfg().translator.engine:
-                inner_bar.set_description('翻译影片信息')
-                success = translate_movie_info(movie.info)
-                check_step(success)
-
-            generate_names(movie)
-            check_step(movie.save_dir, '无法按命名规则生成目标文件夹')
-            if not os.path.exists(movie.save_dir):
-                os.makedirs(movie.save_dir)
-
-            inner_bar.set_description('下载封面图片')
-            if Cfg().summarizer.cover.highres:
-                cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
-            else:
-                cover_dl = download_cover(movie.info.covers, movie.fanart_file)
-            check_step(cover_dl, '下载封面图片失败')
-            cover, pic_path = cover_dl
-            # 确保实际下载的封面的url与即将写入到movie.info中的一致
-            if cover != movie.info.cover:
-                movie.info.cover = cover
-            # 根据实际下载的封面的格式更新fanart/poster等图片的文件名
-            if pic_path != movie.fanart_file:
-                movie.fanart_file = pic_path
-                actual_ext = os.path.splitext(pic_path)[1]
-                movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
-
-            process_poster(movie)
-
-            check_step(True)
-
-            if Cfg().summarizer.extra_fanarts.enabled:
-                scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
-                inner_bar.set_description('下载剧照')
-                if movie.info.preview_pics:
-                    extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
-                    os.makedirs(extrafanartdir, exist_ok=True)
-                    for (i, pic_url) in enumerate(movie.info.preview_pics):
-                        inner_bar.set_description(f"Downloading extrafanart {i} from url: {pic_url}")
-                        ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
-                        fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
-                        try:
-                            info = download(pic_url, fanart_destination)
-                            if valid_pic(fanart_destination):
-                                filesize = get_fmt_size(fanart_destination)
-                                width, height = get_pic_size(fanart_destination)
-                                elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
-                                speed = get_fmt_size(info['rate'] or 0) + '/s'
-                                logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
-                            else:
-                                logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效）")
-                        except Exception as e:
-                            logger.warning(f"下载剧照{i}: {pic_url}失败: {e}")
+        if Cfg().summarizer.extra_fanarts.enabled:
+            scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
+            if movie.info.preview_pics:
+                extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
+                os.makedirs(extrafanartdir, exist_ok=True)
+                for (i, pic_url) in enumerate(movie.info.preview_pics):
+                    ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
+                    fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
+                    try:
+                        info = download(pic_url, fanart_destination)
+                        if valid_pic(fanart_destination):
+                            filesize = get_fmt_size(fanart_destination)
+                            width, height = get_pic_size(fanart_destination)
+                            elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
+                            speed = get_fmt_size(info['rate'] or 0) + '/s'
+                            logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
+                        else:
+                            logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效）")
+                    except Exception as e:
+                        logger.warning(f"下载剧照{i}: {pic_url}失败: {e}")
+                    if scrape_interval > 0:
                         time.sleep(scrape_interval)
-                check_step(True)
 
-            inner_bar.set_description('写入NFO')
-            write_nfo(movie.info, movie.nfo_file)
-            check_step(True)
-            if Cfg().summarizer.move_files:
-                inner_bar.set_description('移动影片文件')
-                movie.rename_files(Cfg().summarizer.path.hard_link)
-                check_step(True)
-                logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
-            else:
-                logger.info(f'刮削完成，相关文件已保存到: {movie.nfo_file}\n')
+        write_nfo(movie.info, movie.nfo_file)
+        if Cfg().summarizer.move_files:
+            movie.rename_files(Cfg().summarizer.path.hard_link)
+            logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
+        else:
+            logger.info(f'刮削完成，相关文件已保存到: {movie.nfo_file}\n')
 
-            if movie != all_movies[-1] and Cfg().crawler.sleep_after_scraping > Duration(0):
-                time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
-            return_movies.append(movie)
-        except Exception as e:
-            logger.debug(e, exc_info=True)
-            logger.error(f'整理失败: {e}')
-        finally:
-            if inner_bar is not None:
-                inner_bar.close()
-    failed_count = len(all_movies) - len(return_movies)
+        if Cfg().crawler.sleep_after_scraping > Duration(0):
+            time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
+        return movie
+
+    total = len(all_movies)
+    if total == 0:
+        logger.info('整理结束: 成功 0 部, 失败 0 部')
+        return []
+    workers = max(1, min(int(Cfg().other.workers), total))
+    return_movies = []
+    bar = tqdm(total=total, desc='整理影片', ascii=True, leave=False)
+    try:
+        if workers == 1:
+            for movie in all_movies:
+                try:
+                    return_movies.append(process_movie(movie))
+                except Exception as e:
+                    logger.debug(e, exc_info=True)
+                    logger.error(f"整理失败 [{movie.dvdid or movie.cid}]: {e}")
+                finally:
+                    bar.update(1)
+        else:
+            logger.info(f'并发整理: {workers} 个线程同时处理 {total} 部影片')
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                future_to_movie = {executor.submit(process_movie, movie): movie for movie in all_movies}
+                for future in as_completed(future_to_movie):
+                    movie = future_to_movie[future]
+                    try:
+                        return_movies.append(future.result())
+                    except Exception as e:
+                        logger.debug(e, exc_info=True)
+                        logger.error(f"整理失败 [{movie.dvdid or movie.cid}]: {e}")
+                    finally:
+                        bar.update(1)
+    finally:
+        bar.close()
+    failed_count = total - len(return_movies)
     logger.info(f'整理结束: 成功 {len(return_movies)} 部, 失败 {failed_count} 部')
     return return_movies
+
+
+def rename_actress_dirs(root):
+    """原地重刮完成后，把输出目录下仍为日文女优名的文件夹改为缓存中的中文名"""
+    from javsp.web.translate import get_actress_translation_cache
+    cache = get_actress_translation_cache()
+    if not cache:
+        return
+    renamed = 0
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if not os.path.isdir(path):
+            continue
+        zh = cache.get(name)
+        if not zh or zh == name:
+            continue
+        zh = replace_illegal_chars(zh.strip())
+        target = os.path.join(root, zh)
+        if os.path.exists(target):
+            logger.warning(f'女优目录改名跳过（目标已存在）: {name} -> {zh}')
+            continue
+        try:
+            os.rename(path, target)
+            renamed += 1
+            logger.info(f'女优目录已中文化: {name} -> {zh}')
+        except OSError as e:
+            logger.warning(f'女优目录改名失败: {name} -> {zh}: {e}')
+    if renamed:
+        logger.info(f'共重命名 {renamed} 个女优目录')
 
 
 def download_cover(covers, fanart_path, big_covers=[]):
@@ -640,6 +669,9 @@ def entry():
     if Cfg().scanner.manual:
         reviewMovieID(movies, root)
     processed = RunNormalMode(movies)
+    if (not Cfg().summarizer.move_files and Cfg().translator.engine
+            and getattr(Cfg().translator.fields, 'actress', False)):
+        rename_actress_dirs(os.getcwd())
 
     sys.exit(0 if processed else 1)
 

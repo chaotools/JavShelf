@@ -4,6 +4,7 @@ import sys
 import time
 import shutil
 import logging
+import threading
 import requests
 import contextlib
 import cloudscraper
@@ -41,7 +42,7 @@ def read_proxy():
 # 需要使用不同的UA、语言等）。每次都传递参数很麻烦，而且会面临函数参数越加越多的问题。因此添加这个
 # 处理网络请求的类，它带有默认的属性，但是也可以在各个抓取器模块里进行进行定制
 class Request():
-    """作为网络请求出口并支持各个模块定制功能"""
+    """作为网络请求出口并支持各个模块定制功能（cloudscraper会话按线程隔离，支持多线程并发调用）"""
     def __init__(self, use_scraper=False) -> None:
         # 必须使用copy()，否则各个模块对headers的修改都将会指向本模块中定义的headers变量，导致只有最后一个对headers的修改生效
         self.headers = headers.copy()
@@ -49,54 +50,54 @@ class Request():
 
         self.proxies = read_proxy()
         self.timeout = Cfg().network.timeout.total_seconds()
-        if not use_scraper:
-            self.scraper = None
-            self.__get = requests.get
-            self.__post = requests.post
-            self.__head = requests.head
-        else:
-            self.scraper = cloudscraper.create_scraper()
-            self.__get = self._scraper_monitor(self.scraper.get, requests.get)
-            self.__post = self._scraper_monitor(self.scraper.post, requests.post)
-            self.__head = self._scraper_monitor(self.scraper.head, requests.head)
+        self.use_scraper = use_scraper
+        self._local = threading.local()
 
-    def _scraper_monitor(self, func, fallback):
-        """监控cloudscraper的工作状态，遇到不支持的Challenge时尝试退回常规的requests请求"""
-        def wrapper(*args, **kw):
-            try:
-                return func(*args, **kw)
-            except Exception as e:
-                logger.debug(f"无法通过CloudFlare检测: '{e}', 尝试退回常规的requests请求")
-                return fallback(*args, **kw)
-        return wrapper
+    def _get_scraper(self):
+        """获取当前线程专属的cloudscraper实例"""
+        scraper = getattr(self._local, 'scraper', None)
+        if scraper is None:
+            scraper = cloudscraper.create_scraper()
+            self._local.scraper = scraper
+        return scraper
+
+    def _request(self, method, *args, **kw):
+        """使用cloudscraper发起请求，遇到不支持的Challenge时尝试退回常规的requests请求"""
+        if not self.use_scraper:
+            return getattr(requests, method)(*args, **kw)
+        try:
+            return getattr(self._get_scraper(), method)(*args, **kw)
+        except Exception as e:
+            logger.debug(f"无法通过CloudFlare检测: '{e}', 尝试退回常规的requests请求")
+            return getattr(requests, method)(*args, **kw)
 
     def get(self, url, delay_raise=False):
-        r = self.__get(url,
-                      headers=self.headers,
-                      proxies=self.proxies,
-                      cookies=self.cookies,
-                      timeout=self.timeout)
+        r = self._request('get', url,
+                          headers=self.headers,
+                          proxies=self.proxies,
+                          cookies=self.cookies,
+                          timeout=self.timeout)
         if not delay_raise:
             r.raise_for_status()
         return r
 
     def post(self, url, data, delay_raise=False):
-        r = self.__post(url,
-                      data=data,
-                      headers=self.headers,
-                      proxies=self.proxies,
-                      cookies=self.cookies,
-                      timeout=self.timeout)
+        r = self._request('post', url,
+                          data=data,
+                          headers=self.headers,
+                          proxies=self.proxies,
+                          cookies=self.cookies,
+                          timeout=self.timeout)
         if not delay_raise:
             r.raise_for_status()
         return r
 
     def head(self, url, delay_raise=True):
-        r = self.__head(url,
-                      headers=self.headers,
-                      proxies=self.proxies,
-                      cookies=self.cookies,
-                      timeout=self.timeout)
+        r = self._request('head', url,
+                          headers=self.headers,
+                          proxies=self.proxies,
+                          cookies=self.cookies,
+                          timeout=self.timeout)
         if not delay_raise:
             r.raise_for_status()
         return r

@@ -2,6 +2,7 @@
 import re
 import json
 import logging
+import threading
 import requests
 
 from javsp.web.base import read_proxy, headers as base_headers
@@ -13,8 +14,8 @@ from javsp.datatype import MovieInfo
 logger = logging.getLogger(__name__)
 base_url = str(Cfg().network.proxy_free[CrawlerID.avsox]).rstrip('/')
 
-_session = None
-_csrf_token = None
+# 每个线程使用独立的会话与CSRF凭据，避免并发请求时互相干扰
+_local = threading.local()
 
 
 def _normalize_id(avid: str) -> str:
@@ -25,7 +26,6 @@ def _normalize_id(avid: str) -> str:
 
 def _init_session():
     """创建会话并从首页获取 CSRF 凭据"""
-    global _session, _csrf_token
     session = requests.Session()
     session.headers.update(base_headers)
     session.proxies = read_proxy()
@@ -34,28 +34,28 @@ def _init_session():
     match = re.search(r'<meta name="csrf-token" content="([^"]+)"', resp.text)
     if not match:
         raise WebsiteError('AVSOX: 无法从页面获取 CSRF Token')
-    _session, _csrf_token = session, match.group(1)
+    _local.session = session
+    _local.csrf_token = match.group(1)
 
 
 def _api_call(method: str, *args):
     """调用站点 JSON 接口，args 按前端约定作为 JSON 数组发送"""
-    global _session, _csrf_token
     timeout = Cfg().network.timeout.total_seconds()
     last_err = None
     for _ in range(2):
         try:
-            if _session is None:
+            if getattr(_local, 'session', None) is None:
                 _init_session()
             req_headers = {
                 'X-Requested-With': 'XMLHttpRequest',
-                'X-CSRF-Token': _csrf_token,
+                'X-CSRF-Token': _local.csrf_token,
                 'Content-Type': 'application/json',
                 'Accept': 'application/json, text/plain, */*',
                 'Origin': base_url,
                 'Referer': f'{base_url}/tw',
             }
-            resp = _session.post(f'{base_url}/javu/data/api/{method}', headers=req_headers,
-                                 data=json.dumps(list(args)), timeout=timeout)
+            resp = _local.session.post(f'{base_url}/javu/data/api/{method}', headers=req_headers,
+                                       data=json.dumps(list(args)), timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
             if data.get('code') != 200:
@@ -63,7 +63,8 @@ def _api_call(method: str, *args):
             return data.get('data')
         except (requests.exceptions.RequestException, ValueError, WebsiteError) as e:
             last_err = e
-            _session, _csrf_token = None, None
+            _local.session = None
+            _local.csrf_token = None
     raise last_err
 
 

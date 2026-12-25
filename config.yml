@@ -43,7 +43,7 @@ crawler:
   # airav avsox avwiki fanza fc2 fc2fan javbus javdb javlib javmenu jav321 mgstage prestige arzon arzon_iv
   selection:
     normal: [airav, avsox, javbus, javdb, javlib, jav321, mgstage, prestige]
-    fc2: [avsox, javdb, javmenu, fc2]
+    fc2: [avsox, javdb, javmenu]
     cid: [fanza]
     getchu: [dl_getchu]
     gyutto: [gyutto]
@@ -151,7 +151,10 @@ summarizer:
 translator:
   # 翻译引擎，可选: google, bing, baidu, claude(haiku), openai （Google可以直接免费使用。留空表示禁用翻译功能）
   # 进阶功能的文档 https://github.com/Yuukiy/JavSP/wiki/Translation-%7C-%E7%BF%BB%E8%AF%91
-  engine: null
+  engine:
+    name: sakura
+    url: 'http://127.0.0.1:8080/v1/chat/completions'
+    model: 'sakura-8b'
   ## 使用百度翻译: {{{
   # engine: 
   #   name: baidu
@@ -187,11 +190,15 @@ translator:
     title: true
     # 是否翻译剧情简介
     plot: true
+    # 是否翻译女优名（用于目录名和NFO演员名）
+    actress: true
   
 ################################
 other:
   # 是否在stdin/stdout进行交互
   interactive: true
+  # 同时整理影片的线程数（1为逐部串行，建议2~4；并发太高可能触发站点限流）
+  workers: 3
   # 以下两项已弃用（自动更新检查已移除），保留仅为兼容旧配置文件
   check_update: true
   auto_update: false

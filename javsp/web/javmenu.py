@@ -47,10 +47,16 @@ def parse_data(movie: MovieInfo):
         title = title.replace(suffix, '')
     title = title.replace(movie.dvdid, '').strip()
 
-    cover_tags = html.xpath("//div[@class='single-video']//img/@src") \
-        or html.xpath("//div[@class='single-video']//video/@data-poster") \
-        or html.xpath("//img[contains(@class,'lazy')]/@data-src")
-    movie.cover = cover_tags[0].strip() if cover_tags else None
+    cover_candidates = (
+        html.xpath("//div[@class='single-video']//video/@poster")
+        or html.xpath("//meta[@property='og:image']/@content")
+        or html.xpath("//div[@class='single-video']//img/@src")
+        or html.xpath("//div[@class='single-video']//video/@data-poster")
+    )
+    # 过滤掉无封面时使用的占位图
+    cover_candidates = [u.strip() for u in cover_candidates
+                        if u and u.strip() and 'no_preview' not in u and 'loading' not in u]
+    movie.cover = cover_candidates[0] if cover_candidates else None
 
     info = html.xpath("//div[@class='card-body']")
     info = info[0] if info else html

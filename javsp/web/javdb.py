@@ -2,6 +2,7 @@
 import os
 import re
 import logging
+import threading
 
 from javsp.web.base import Request, resp2html
 from javsp.web.exceptions import *
@@ -30,36 +31,58 @@ def _new_request(cookies=None):
     return req
 
 
-# 初始化Request实例。使用scraper绕过CloudFlare后，需要指定网页语言，否则可能会返回其他语言网页，影响解析
-request = _new_request()
+# 每个线程使用独立的Request实例（cloudscraper会话不共享），避免并发整理时互相干扰
+_local = threading.local()
+_cookies_lock = threading.Lock()
+_cookies_pool = None
+
+
+def _get_request():
+    req = getattr(_local, 'request', None)
+    if req is None:
+        req = _new_request()
+        _local.request = req
+    return req
+
+
+def _set_request(req):
+    _local.request = req
+
+
+def _get_cookies_pool():
+    """读取浏览器中的JavDB登录Cookies（只读取一次，多线程安全）"""
+    global _cookies_pool
+    if _cookies_pool is None:
+        with _cookies_lock:
+            if _cookies_pool is None:
+                try:
+                    _cookies_pool = get_browsers_cookies()
+                except (PermissionError, OSError) as e:
+                    logger.warning(f"无法从浏览器Cookies文件获取JavDB的登录凭据({e})，可能是安全软件在保护浏览器Cookies文件", exc_info=True)
+                    _cookies_pool = []
+                except Exception as e:
+                    logger.warning(f"获取JavDB的登录凭据时出错({e})，你可能使用的是国内定制版等非官方Chrome系浏览器", exc_info=True)
+                    _cookies_pool = []
+    return _cookies_pool
 
 
 def get_html_wrapper(url, _retried=False):
     """包装外发的request请求并负责转换为可xpath的html，同时处理Cookies无效等问题"""
-    global request, cookies_pool
-    r = request.get(url, delay_raise=True)
+    r = _get_request().get(url, delay_raise=True)
     if r.status_code == 200:
         # 发生重定向可能仅仅是域名重定向，因此还要检查url以判断是否被跳转到了登录页
         if r.history and '/login' in r.url:
             if not _retried:
                 # 游客会话访问达到次数限制后会被重定向到登录页，换一个新会话重试
                 logger.debug('JavDB: 当前会话访问受限，创建新会话重试')
-                request = _new_request()
+                _set_request(_new_request())
                 return get_html_wrapper(url, _retried=True)
             # 新会话仍被要求登录，再尝试读取浏览器中的登录Cookies
-            if 'cookies_pool' not in globals():
-                try:
-                    cookies_pool = get_browsers_cookies()
-                except (PermissionError, OSError) as e:
-                    logger.warning(f"无法从浏览器Cookies文件获取JavDB的登录凭据({e})，可能是安全软件在保护浏览器Cookies文件", exc_info=True)
-                    cookies_pool = []
-                except Exception as e:
-                    logger.warning(f"获取JavDB的登录凭据时出错({e})，你可能使用的是国内定制版等非官方Chrome系浏览器", exc_info=True)
-                    cookies_pool = []
+            cookies_pool = _get_cookies_pool()
             if len(cookies_pool) > 0:
                 item = cookies_pool.pop()
                 # 更换Cookies时需要创建新的request实例，否则cloudscraper会保留它内部第一次发起网络访问时获得的Cookies
-                request = _new_request(item['cookies'])
+                _set_request(_new_request(item['cookies']))
                 cookies_source = (item['profile'], item['site'])
                 logger.debug(f'未携带有效Cookies而发生重定向，尝试更换Cookies为: {cookies_source}')
                 return get_html_wrapper(url, _retried=True)
@@ -89,8 +112,9 @@ def get_html_wrapper(url, _retried=False):
 def get_user_info(site, cookies):
     """获取cookies对应的JavDB用户信息"""
     try:
-        request.cookies = cookies
-        html = request.get_html(f'https://{site}/users/profile')
+        req = _get_request()
+        req.cookies = cookies
+        html = req.get_html(f'https://{site}/users/profile')
     except Exception as e:
         logger.info('JavDB: 获取用户信息时出错')
         logger.debug(e, exc_info=1)
@@ -107,7 +131,7 @@ def get_user_info(site, cookies):
 def get_valid_cookies():
     """扫描浏览器，获取一个可用的Cookies"""
     # 经测试，Cookies所发往的域名不需要和登录时的域名保持一致，只要Cookies有效即可在多个域名间使用
-    for d in cookies_pool:
+    for d in _get_cookies_pool():
         info = get_user_info(d['site'], d['cookies'])
         if info:
             return d['cookies']
@@ -221,7 +245,7 @@ def parse_clean_data(movie: MovieInfo):
         parse_data(movie)
         # 检查封面URL是否真的存在对应图片
         if movie.cover is not None:
-            r = request.head(movie.cover)
+            r = _get_request().head(movie.cover)
             if r.status_code != 200:
                 movie.cover = None
     except SiteBlocked:
