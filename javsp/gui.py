@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import json
 import tempfile
 import subprocess
 import urllib.request
@@ -64,6 +65,7 @@ class MainWindow(QMainWindow):
         self.app_dir = _app_dir()
         self.local_ai = _local_ai_dir()
         self.log_path = self.app_dir / 'JavSP.log'
+        self.failure_file = self.app_dir / '失败列表.json'
 
         self.proc = None
         self.server_proc = None
@@ -74,6 +76,8 @@ class MainWindow(QMainWindow):
         self.total = 0
         self.done = 0
         self.failed = []
+        self.failed_items = []
+        self.last_run = None
         self.summary = ''
         self.stop_requested = False
         self.stop_time = 0.0
@@ -162,6 +166,13 @@ class MainWindow(QMainWindow):
         self.failures_list = QListWidget()
         self.failures_list.setMaximumHeight(90)
         fail_layout.addWidget(self.failures_list)
+        fail_btns = QHBoxLayout()
+        self.retry_btn = QPushButton('重试失败项')
+        self.retry_btn.setEnabled(False)
+        self.retry_btn.clicked.connect(self._on_retry_failed)
+        fail_btns.addWidget(self.retry_btn)
+        fail_btns.addStretch(1)
+        fail_layout.addLayout(fail_btns)
         root.addWidget(fail_group)
 
         log_group = QGroupBox('运行日志')
@@ -180,12 +191,13 @@ class MainWindow(QMainWindow):
         if default_dir.is_dir():
             self.folder_edit.setText(str(default_dir))
         self._update_mode_hint()
+        self._update_retry_button()
 
     def _update_mode_hint(self):
         if self.mode_combo.currentIndex() == 0:
             self.mode_hint.setText('整理新影片：扫描所选文件夹，抓取、翻译并移动到其下的“#整理完成”目录（已含 NFO 的目录会跳过）。')
         else:
-            self.mode_hint.setText('重新刮削已整理：原地更新所选“#整理完成”里影片的封面/海报/NFO（不移动视频、不重下剧照）；若选择的是库根目录会自动进入其“#整理完成”。')
+            self.mode_hint.setText('重新刮削已整理：全面重刮所选“#整理完成”里所有影片（不跳过同番号多版本），按中文标题更新文件夹名与封面/海报/剧照/NFO（不移动视频）；若选择的是库根目录会自动进入其“#整理完成”。')
 
     def _on_browse(self):
         start_dir = self.folder_edit.text().strip() or str(Path.home())
@@ -201,19 +213,29 @@ class MainWindow(QMainWindow):
         if not folder or not Path(folder).is_dir():
             QMessageBox.warning(self, '提示', '请选择一个存在的文件夹')
             return
-        rescan = self.mode_combo.currentIndex() == 1
+        self._start_run(folder, self.mode_combo.currentIndex() == 1)
+
+    def _start_run(self, folder: str, rescan: bool, only_ids=None):
+        if self.state != 'idle':
+            return
         input_dir = Path(folder)
         if rescan:
             sub = input_dir / '#整理完成'
             if sub.is_dir():
                 input_dir = sub
         try:
-            self.cfg_path = self._prepare_config(input_dir, rescan)
+            self.cfg_path = self._prepare_config(input_dir, rescan, only_ids)
         except Exception as e:
             QMessageBox.critical(self, '错误', f'生成配置失败：{e}')
             return
 
         self.failed = []
+        self.failed_items = []
+        self.last_run = {
+            'mode': 'rescan' if rescan else 'normal',
+            'folder': folder,
+            'input_dir': str(input_dir),
+        }
         self.summary = ''
         self.total = 0
         self.done = 0
@@ -229,7 +251,10 @@ class MainWindow(QMainWindow):
 
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self.retry_btn.setEnabled(False)
         self._append_log('开始任务：' + str(input_dir))
+        if only_ids:
+            self._append_log('仅重试上次失败项：' + ', '.join(str(i) for i in only_ids))
 
         if self.translate_check.isChecked():
             if _server_healthy():
@@ -253,22 +278,22 @@ class MainWindow(QMainWindow):
             self.service_label.setText('翻译服务：未启用')
             self._launch_job()
 
-    def _prepare_config(self, input_dir: Path, rescan: bool) -> Path:
+    def _prepare_config(self, input_dir: Path, rescan: bool, only_ids=None) -> Path:
         base = self.app_dir / 'config.yml'
         if not base.exists():
             raise FileNotFoundError(f'找不到配置文件: {base}')
         cfg = yaml.safe_load(base.read_text(encoding='utf-8'))
         cfg['scanner']['input_directory'] = str(input_dir)
         cfg['scanner']['manual'] = False
+        cfg['scanner']['only_ids'] = list(only_ids or [])
         cfg['other']['workers'] = int(self.workers_spin.value())
         if rescan:
             cfg['scanner']['skip_nfo_dir'] = False
             cfg['summarizer']['move_files'] = False
-            cfg['summarizer']['extra_fanarts']['enabled'] = False
         else:
             cfg['summarizer']['move_files'] = True
-            cfg['summarizer']['extra_fanarts']['enabled'] = True
-            cfg['summarizer']['extra_fanarts']['scrap_interval'] = 'PT0.2S'
+        cfg['summarizer']['extra_fanarts']['enabled'] = True
+        cfg['summarizer']['extra_fanarts']['scrap_interval'] = 'PT0.2S'
         if self.translate_check.isChecked():
             cfg['translator']['engine'] = {
                 'name': 'sakura',
@@ -422,6 +447,7 @@ class MainWindow(QMainWindow):
             self.done += 1
             item = f'[{m.group(1)}] {m.group(2)}'
             self.failed.append(item)
+            self.failed_items.append({'id': m.group(1), 'error': m.group(2)})
             self.failures_list.addItem(item)
             self.fail_group.setTitle(f'失败列表（{len(self.failed)}）')
             self._update_progress()
@@ -439,6 +465,56 @@ class MainWindow(QMainWindow):
         else:
             self.status_label.setText(f'正在整理…已完成 {self.done} 部（失败 {len(self.failed)}）')
 
+    def _load_saved_failures(self):
+        try:
+            data = json.loads(self.failure_file.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _save_failures(self):
+        if self.last_run is None:
+            return
+        data = {
+            'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'mode': self.last_run.get('mode'),
+            'folder': self.last_run.get('folder'),
+            'input_dir': self.last_run.get('input_dir'),
+            'items': list(self.failed_items),
+        }
+        try:
+            self.failure_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError as e:
+            self._append_log(f'保存失败列表失败：{e}')
+        self._update_retry_button()
+
+    def _update_retry_button(self):
+        data = self._load_saved_failures()
+        enabled = self.state == 'idle' and bool(data and data.get('items'))
+        self.retry_btn.setEnabled(enabled)
+
+    def _on_retry_failed(self):
+        if self.state != 'idle':
+            return
+        data = self._load_saved_failures()
+        items = (data or {}).get('items') or []
+        ids = []
+        for item in items:
+            if isinstance(item, dict) and item.get('id'):
+                ids.append(str(item['id']))
+        if not ids:
+            QMessageBox.information(self, '提示', '没有可重试的失败记录')
+            self._update_retry_button()
+            return
+        folder = str((data or {}).get('folder') or (data or {}).get('input_dir') or '').strip()
+        if not folder or not Path(folder).is_dir():
+            QMessageBox.warning(self, '提示', f'上次的影片文件夹不存在：{folder}')
+            return
+        rescan = data.get('mode') == 'rescan'
+        self.folder_edit.setText(folder)
+        self.mode_combo.setCurrentIndex(1 if rescan else 0)
+        self._start_run(folder, rescan, ids)
+
     def _on_job_finished(self, code):
         self.timer.stop()
         self.proc = None
@@ -446,6 +522,7 @@ class MainWindow(QMainWindow):
         self.stop_requested = False
         self._stop_translation_server()
         self._reset_idle()
+        self._save_failures()
         if self.total > 0:
             self.progress.setValue(min(self.done, self.total))
         if self.summary:
@@ -469,6 +546,7 @@ class MainWindow(QMainWindow):
         self.state = 'idle'
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self._update_retry_button()
 
     def closeEvent(self, event):
         self.timer.stop()
@@ -482,6 +560,7 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
         self._stop_translation_server()
+        self._save_failures()
         event.accept()
 
 

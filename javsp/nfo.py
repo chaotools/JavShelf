@@ -1,4 +1,6 @@
 """与操作nfo文件相关的功能"""
+import json
+
 from lxml.etree import tostring
 from lxml.builder import E
 
@@ -112,6 +114,21 @@ def write_nfo(info: MovieInfo, nfo_file):
     with open(nfo_file, 'wt', encoding='utf-8') as f:
         f.write(tostring(nfo, encoding='unicode', pretty_print=True,
                          doctype='<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>'))
+
+
+def write_movie_json(movie, json_file):
+    """将合并后的完整字段以及各站点原始数据写入 JSON 侧车文件"""
+    info = movie.info
+    data = {}
+    for key, value in vars(info).items():
+        if key in ('title_break', 'ori_title_break'):
+            continue
+        data[key] = value
+    sources = getattr(movie, 'crawler_sources', None)
+    if sources:
+        data['sources'] = sources
+    with open(json_file, 'wt', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
 
 
 if __name__ == "__main__":

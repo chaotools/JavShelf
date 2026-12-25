@@ -29,6 +29,80 @@ from javsp.cropper import Cropper, get_cropper
 
 logger = logging.getLogger('main')
 
+_CRAWLER_STATS_LOCK = threading.Lock()
+_CRAWLER_STATS = {}
+_CRAWLER_CONSECUTIVE_FAILURES = {}
+_CRAWLER_DISABLED = {}
+_CRAWLER_FAILURE_THRESHOLD = 3
+_CRAWLER_OUTCOME_LABELS = {
+    'success': '成功',
+    'not_found': '未找到',
+    'network_error': '网络失败',
+    'blocked': '受限/风控',
+    'error': '异常',
+    'duplicate': '重复',
+    'skipped': '已跳过',
+}
+
+
+def reset_crawler_stats():
+    with _CRAWLER_STATS_LOCK:
+        _CRAWLER_STATS.clear()
+        _CRAWLER_CONSECUTIVE_FAILURES.clear()
+        _CRAWLER_DISABLED.clear()
+
+
+def _crawler_record(site, outcome):
+    with _CRAWLER_STATS_LOCK:
+        stats = _CRAWLER_STATS.setdefault(site, {})
+        stats[outcome] = stats.get(outcome, 0) + 1
+
+
+def _crawler_success(site, outcome='success'):
+    with _CRAWLER_STATS_LOCK:
+        stats = _CRAWLER_STATS.setdefault(site, {})
+        stats[outcome] = stats.get(outcome, 0) + 1
+        _CRAWLER_CONSECUTIVE_FAILURES[site] = 0
+
+
+def _crawler_failure(site, outcome):
+    disabled_now = False
+    with _CRAWLER_STATS_LOCK:
+        stats = _CRAWLER_STATS.setdefault(site, {})
+        stats[outcome] = stats.get(outcome, 0) + 1
+        count = _CRAWLER_CONSECUTIVE_FAILURES.get(site, 0) + 1
+        _CRAWLER_CONSECUTIVE_FAILURES[site] = count
+        if count >= _CRAWLER_FAILURE_THRESHOLD and site not in _CRAWLER_DISABLED:
+            _CRAWLER_DISABLED[site] = outcome
+            disabled_now = True
+    if disabled_now:
+        label = _CRAWLER_OUTCOME_LABELS.get(outcome, outcome)
+        logger.warning(f'{site}: 连续 {_CRAWLER_FAILURE_THRESHOLD} 次{label}，本轮后续将跳过该站点')
+
+
+def _crawler_is_disabled(site):
+    with _CRAWLER_STATS_LOCK:
+        return site in _CRAWLER_DISABLED
+
+
+def log_crawler_stats():
+    with _CRAWLER_STATS_LOCK:
+        stats = {site: dict(counts) for site, counts in _CRAWLER_STATS.items()}
+        disabled = dict(_CRAWLER_DISABLED)
+    if not stats:
+        return
+    order = ('success', 'not_found', 'network_error', 'blocked', 'error', 'duplicate', 'skipped')
+    parts = []
+    for site in sorted(stats):
+        counts = stats[site]
+        detail = '/'.join(f'{_CRAWLER_OUTCOME_LABELS.get(k, k)}{counts[k]}' for k in order if counts.get(k))
+        parts.append(f'{site}（{detail}）')
+    logger.info('站点统计: ' + '；'.join(parts))
+    if disabled:
+        skipped = '、'.join(f'{site}（{_CRAWLER_OUTCOME_LABELS.get(outcome, outcome)}）'
+                           for site, outcome in sorted(disabled.items()))
+        logger.info('本轮已熔断跳过: ' + skipped)
+
 
 def setup_logging():
     """配置日志：控制台输出INFO以上，JavSP.log记录DEBUG以上"""
@@ -52,7 +126,7 @@ def setup_logging():
 
 
 from javsp.lib import resource_path
-from javsp.nfo import write_nfo
+from javsp.nfo import write_nfo, write_movie_json
 from javsp.file import *
 from javsp.func import *
 from javsp.image import *
@@ -90,34 +164,45 @@ def import_crawlers():
 # 爬虫是IO密集型任务，可以通过多线程提升效率
 def parallel_crawler(movie: Movie, tqdm_bar=None):
     """使用多线程抓取不同网站的数据"""
-    def wrapper(parser, info: MovieInfo, retry):
+    def wrapper(parser, info: MovieInfo, retry, site=None):
         """对抓取器函数进行包装，便于更新提示信息和自动重试"""
         crawler_name = threading.current_thread().name
-        task_info = f'Crawler: {crawler_name}: {info.dvdid}'
+        site_name = site or crawler_name
+        if _crawler_is_disabled(site_name):
+            _crawler_record(site_name, 'skipped')
+            return
         for cnt in range(retry):
             try:
                 parser(info)
                 movie_id = info.dvdid or info.cid
                 logger.debug(f"{crawler_name}: 抓取成功: '{movie_id}': '{info.url}'")
                 setattr(info, 'success', True)
+                _crawler_success(site_name)
                 if isinstance(tqdm_bar, tqdm):
                     tqdm_bar.set_description(f'{crawler_name}: 抓取完成')
                 break
             except MovieNotFoundError as e:
                 logger.debug(e)
+                _crawler_success(site_name, 'not_found')
                 break
             except MovieDuplicateError as e:
                 logger.exception(e)
+                _crawler_success(site_name, 'duplicate')
                 break
             except (SiteBlocked, SitePermissionError, CredentialError) as e:
                 logger.error(e)
+                _crawler_failure(site_name, 'blocked')
                 break
             except requests.exceptions.RequestException as e:
                 logger.debug(f'{crawler_name}: 网络错误，正在重试 ({cnt+1}/{retry}): \n{repr(e)}')
                 if isinstance(tqdm_bar, tqdm):
                     tqdm_bar.set_description(f'{crawler_name}: 网络错误，正在重试')
+                if cnt + 1 >= retry:
+                    _crawler_failure(site_name, 'network_error')
             except Exception as e:
                 logger.exception(e)
+                _crawler_record(site_name, 'error')
+                break
 
     # 根据影片的数据源获取对应的抓取器
     crawler_mods: List[CrawlerID] = Cfg().crawler.selection[movie.data_src]
@@ -141,9 +226,9 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         # 将all_info中的info实例传递给parser，parser抓取完成后，info实例的值已经完成更新
         # TODO: 抓取器如果带有parse_data_raw，说明它已经自行进行了重试处理，此时将重试次数设置为1
         if hasattr(mod_obj, 'parse_data_raw'):
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, 1))
+            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, 1, mod_partial))
         else:
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, Cfg().network.retry))
+            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, Cfg().network.retry, mod_partial))
         th.start()
         thread_pool.append(th)
     # 等待所有线程结束
@@ -164,7 +249,18 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
             movie.data_src = 'normal'
             movie.cid = None
             all_info = {k: v for k, v in all_info.items() if k in normal_names}
-    # 删除抓取失败的站点对应的数据
+    # 删除抓取失败的站点对应的数据（先把各站点原始数据保存到movie上，供 movie.json 使用）
+    raw_sources = {}
+    for name, info_obj in all_info.items():
+        data = {}
+        for key, value in vars(info_obj).items():
+            if key == 'success':
+                continue
+            if value is None or value == '' or value == [] or value == {}:
+                continue
+            data[key] = value
+        raw_sources[name] = {'success': hasattr(info_obj, 'success'), **data}
+    movie.crawler_sources = raw_sources
     all_info = {k:v for k,v in all_info.items() if hasattr(v, 'success')}
     for info in all_info.values():
         del info.success
@@ -277,6 +373,18 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
     movie.info = final_info
     return True
 
+def _in_place_target_dir(relative_pattern: str) -> str:
+    """原地重刮模式：根据命名模板计算基于扫描根目录的规范目标文件夹"""
+    cwd = os.path.abspath(os.getcwd())
+    rel = os.path.normpath(relative_pattern).strip()
+    parts = rel.split(os.sep)
+    if len(parts) > 1 and os.path.basename(cwd) == parts[0]:
+        return os.path.normpath(os.path.join(os.path.dirname(cwd), rel))
+    if len(parts) > 1:
+        return os.path.normpath(os.path.join(cwd, *parts[1:]))
+    return os.path.normpath(os.path.join(cwd, rel))
+
+
 def generate_names(movie: Movie):
     """按照模板生成相关文件的文件名"""
 
@@ -309,7 +417,6 @@ def generate_names(movie: Movie):
     setattr(info, 'nfo_title', nfo_title)
     
     # 使用字典填充模板，生成相关文件的路径（多分片影片要考虑CD-x部分）
-    cdx = '' if len(movie.files) <= 1 else '-CD1'
     if hasattr(info, 'title_break'):
         title_break = info.title_break
     else:
@@ -321,65 +428,62 @@ def generate_names(movie: Movie):
     copyd = d.copy()
 
     def legalize_info():
-        if movie.save_dir != None:
-            movie.save_dir = legalize_path(movie.save_dir)
-        if movie.nfo_file != None:
-            movie.nfo_file = legalize_path(movie.nfo_file)
-        if movie.fanart_file != None:
-            movie.fanart_file = legalize_path(movie.fanart_file)
-        if movie.poster_file != None:
-            movie.poster_file = legalize_path(movie.poster_file)
+        for attr in ('save_dir', 'nfo_file', 'fanart_file', 'poster_file', 'target_dir'):
+            value = getattr(movie, attr, None)
+            if value is not None:
+                setattr(movie, attr, legalize_path(value))
         if d['title'] != copyd['title']:
             logger.info(f"自动截短标题为:\n{copyd['title']}")
         if d['rawtitle'] != copyd['rawtitle']:
             logger.info(f"自动截短原始标题为:\n{copyd['rawtitle']}")
         return
 
-    copyd['num'] = copyd['num'] + movie.attr_str
-    longest_ext = max((os.path.splitext(i)[1] for i in movie.files), key=len)
-    for end in range(len(ori_title_break), 0, -1):
-        copyd['rawtitle'] = replace_illegal_chars(''.join(ori_title_break[:end]).strip())
-        for sub_end in range(len(title_break), 0, -1):
-            copyd['title'] = replace_illegal_chars(''.join(title_break[:sub_end]).strip())
-            if Cfg().summarizer.move_files:
-                save_dir = os.path.normpath(Cfg().summarizer.path.output_folder_pattern.format(**copyd)).strip()
-                basename = os.path.normpath(Cfg().summarizer.path.basename_pattern.format(**copyd)).strip()
-            else:
-                # 如果不整理文件，则保存抓取的数据到当前目录
-                save_dir = os.path.dirname(movie.files[0])
-                filebasename = os.path.basename(movie.files[0])
-                ext = os.path.splitext(filebasename)[1]
-                basename = filebasename.replace(ext, '')
-            long_path = os.path.join(save_dir, basename+longest_ext)
-            remaining = get_remaining_path_len(os.path.abspath(long_path))
-            if remaining > 0:
-                movie.save_dir = save_dir
-                movie.basename = basename
-                movie.nfo_file = os.path.join(save_dir, Cfg().summarizer.nfo.basename_pattern.format(**copyd) + '.nfo')
-                movie.fanart_file = os.path.join(save_dir, Cfg().summarizer.fanart.basename_pattern.format(**copyd) + '.jpg')
-                movie.poster_file = os.path.join(save_dir, Cfg().summarizer.cover.basename_pattern.format(**copyd) + '.jpg')
-                return legalize_info()
-    else:
-        # 以防万一，当整理路径非常深或者标题起始很长一段没有标点符号时，硬性截短生成的名称
-        copyd['title'] = copyd['title'][:remaining]
-        copyd['rawtitle'] = copyd['rawtitle'][:remaining]
-        # 如果不整理文件，则保存抓取的数据到当前目录
-        if not Cfg().summarizer.move_files:
+    def build_paths():
+        if Cfg().summarizer.move_files:
+            save_dir = os.path.normpath(Cfg().summarizer.path.output_folder_pattern.format(**copyd)).strip()
+            basename = os.path.normpath(Cfg().summarizer.path.basename_pattern.format(**copyd)).strip()
+            target_dir = None
+        else:
+            # 原地重刮：文件先写到原目录，生成规范目标目录后将整个影片文件夹改名/迁移过去
             save_dir = os.path.dirname(movie.files[0])
             filebasename = os.path.basename(movie.files[0])
             ext = os.path.splitext(filebasename)[1]
-            basename = filebasename.replace(ext, '')
-        else:
-            save_dir = os.path.normpath(Cfg().summarizer.path.output_folder_pattern.format(**copyd)).strip()
-            basename = os.path.normpath(Cfg().summarizer.path.basename_pattern.format(**copyd)).strip()
-        movie.save_dir = save_dir
-        movie.basename = basename
+            basename = filebasename[:-len(ext)] if ext else filebasename
+            target_dir = _in_place_target_dir(Cfg().summarizer.path.output_folder_pattern.format(**copyd))
+        check_dir = save_dir if target_dir is None else target_dir
+        remaining = get_remaining_path_len(os.path.abspath(os.path.join(check_dir, basename + longest_ext)))
+        return save_dir, basename, target_dir, remaining
 
-        movie.nfo_file = os.path.join(save_dir, Cfg().summarizer.nfo.basename_pattern.format(**copyd) + '.nfo')
-        movie.fanart_file = os.path.join(save_dir, Cfg().summarizer.fanart.basename_pattern.format(**copyd) + '.jpg')
-        movie.poster_file = os.path.join(save_dir, Cfg().summarizer.cover.basename_pattern.format(**copyd) + '.jpg')
-
-        return legalize_info()
+    copyd['num'] = copyd['num'] + movie.attr_str
+    longest_ext = max((os.path.splitext(i)[1] for i in movie.files), key=len)
+    matched = build_paths()
+    if matched[3] <= 0:
+        found = False
+        for end in range(len(ori_title_break), 0, -1):
+            copyd['rawtitle'] = replace_illegal_chars(''.join(ori_title_break[:end]).strip())
+            for sub_end in range(len(title_break), 0, -1):
+                copyd['title'] = replace_illegal_chars(''.join(title_break[:sub_end]).strip())
+                matched = build_paths()
+                if matched[3] > 0:
+                    found = True
+                    break
+            if found:
+                break
+        # 以防万一，当整理路径非常深或者标题起始很长一段没有标点符号时，逐字硬性截短
+        while not found and matched[3] <= 0 and (copyd['title'] or copyd['rawtitle']):
+            if copyd['title']:
+                copyd['title'] = copyd['title'][:-1].rstrip()
+            else:
+                copyd['rawtitle'] = copyd['rawtitle'][:-1].rstrip()
+            matched = build_paths()
+    save_dir, basename, target_dir, _ = matched
+    movie.save_dir = save_dir
+    movie.basename = basename
+    movie.target_dir = target_dir
+    movie.nfo_file = os.path.join(save_dir, Cfg().summarizer.nfo.basename_pattern.format(**copyd) + '.nfo')
+    movie.fanart_file = os.path.join(save_dir, Cfg().summarizer.fanart.basename_pattern.format(**copyd) + '.jpg')
+    movie.poster_file = os.path.join(save_dir, Cfg().summarizer.cover.basename_pattern.format(**copyd) + '.jpg')
+    return legalize_info()
 
 def reviewMovieID(all_movies, root):
     """人工检查每一部影片的番号"""
@@ -445,6 +549,44 @@ def process_poster(movie: Movie):
         fanart_cropped = background
     fanart_cropped.save(movie.poster_file)
 
+
+def normalize_in_place_folder(movie: Movie):
+    """原地重刮后，将影片文件夹改名/迁移到规范目录结构（#整理完成/{女优}/[{num}] {title}）"""
+    dst_dir = getattr(movie, 'target_dir', None)
+    src_dir = movie.save_dir
+    if not dst_dir or not src_dir:
+        return
+    src_dir = os.path.normpath(src_dir)
+    dst_dir = os.path.normpath(dst_dir)
+    if os.path.normcase(os.path.abspath(src_dir)) == os.path.normcase(os.path.abspath(dst_dir)):
+        return
+    root = os.path.abspath(os.getcwd())
+    os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
+    if os.path.exists(dst_dir):
+        logger.warning(f'目标文件夹已存在，保留原位置: {src_dir} -> {dst_dir}')
+        return
+    try:
+        os.rename(src_dir, dst_dir)
+    except OSError as e:
+        logger.warning(f'重命名影片文件夹失败: {src_dir} -> {dst_dir}: {e}')
+        return
+    logger.info(f"重命名文件夹: '{os.path.relpath(src_dir, root)}' -> '{os.path.relpath(dst_dir, root)}'")
+    for attr in ('nfo_file', 'fanart_file', 'poster_file'):
+        value = getattr(movie, attr)
+        if value and value.startswith(src_dir + os.sep):
+            setattr(movie, attr, dst_dir + value[len(src_dir):])
+    movie.files = [dst_dir + f[len(src_dir):] if f.startswith(src_dir + os.sep) else f for f in movie.files]
+    movie.save_dir = dst_dir
+    # 原女优目录搬空后清理
+    old_parent = os.path.dirname(src_dir)
+    try:
+        if os.path.abspath(old_parent) != root and os.path.commonpath([root, os.path.abspath(old_parent)]) == root:
+            if not os.listdir(old_parent):
+                os.rmdir(old_parent)
+    except (OSError, ValueError):
+        pass
+
+
 def RunNormalMode(all_movies):
     """普通整理模式（按 other.workers 配置并发处理多部影片）"""
     def process_movie(movie: Movie) -> Movie:
@@ -505,16 +647,19 @@ def RunNormalMode(all_movies):
                         time.sleep(scrape_interval)
 
         write_nfo(movie.info, movie.nfo_file)
+        write_movie_json(movie, os.path.splitext(movie.nfo_file)[0] + '.json')
         if Cfg().summarizer.move_files:
             movie.rename_files(Cfg().summarizer.path.hard_link)
             logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
         else:
-            logger.info(f'刮削完成，相关文件已保存到: {movie.nfo_file}\n')
+            normalize_in_place_folder(movie)
+            logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
 
         if Cfg().crawler.sleep_after_scraping > Duration(0):
             time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
         return movie
 
+    reset_crawler_stats()
     total = len(all_movies)
     if total == 0:
         logger.info('整理结束: 成功 0 部, 失败 0 部')
@@ -549,6 +694,7 @@ def RunNormalMode(all_movies):
         bar.close()
     failed_count = total - len(return_movies)
     logger.info(f'整理结束: 成功 {len(return_movies)} 部, 失败 {failed_count} 部')
+    log_crawler_stats()
     return return_movies
 
 

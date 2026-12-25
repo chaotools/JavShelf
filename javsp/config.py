@@ -17,6 +17,7 @@ class Scanner(BaseConfig):
     minimum_size: ByteSize
     skip_nfo_dir: bool
     manual: bool
+    only_ids: List[str] = Field(default_factory=list)
 
 class CrawlerID(str, Enum):
     airav = 'airav'

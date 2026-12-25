@@ -215,19 +215,20 @@ def translate_actress_names(names, engine) -> dict:
 
 def translate_movie_info(info: MovieInfo):
     """根据配置翻译影片信息（翻译失败时保留原文，不阻断整理流程）"""
-    # 翻译标题
-    if info.title and Cfg().translator.fields.title and info.ori_title is None:
+    # 翻译标题（javdb 等站点也可能预先给出原始标题 ori_title，不能据此判断已翻译）
+    if info.title and Cfg().translator.fields.title:
         result = translate(info.title, Cfg().translator.engine, info.actress)
-        if 'trans' in result:
-            info.ori_title = info.title
+        if result.get('trans'):
+            if not info.ori_title:
+                info.ori_title = info.title
+                # 如果有的话，附加断句信息
+                if 'orig_break' in result:
+                    setattr(info, 'ori_title_break', result['orig_break'])
             info.title = result['trans']
-            # 如果有的话，附加断句信息
-            if 'orig_break' in result:
-                setattr(info, 'ori_title_break', result['orig_break'])
             if 'trans_break' in result:
                 setattr(info, 'title_break', result['trans_break'])
         else:
-            logger.warning('翻译标题时出错，保留原文: ' + result['error'])
+            logger.warning('翻译标题时出错，保留原文: ' + result.get('error', '翻译结果为空'))
     # 翻译简介
     if info.plot and Cfg().translator.fields.plot:
         result = translate(info.plot, Cfg().translator.engine, info.actress)

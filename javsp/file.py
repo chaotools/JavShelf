@@ -22,8 +22,58 @@ logger = logging.getLogger(__name__)
 failed_items = []
 
 
+def _filter_only_ids(movies: List[Movie]) -> List[Movie]:
+    ids = Cfg().scanner.only_ids
+    if not ids:
+        return movies
+    wanted = {i.strip().upper() for i in ids if isinstance(i, str) and i.strip()}
+    matched = [m for m in movies if (m.dvdid or m.cid or '').upper() in wanted]
+    logger.info(f'按失败列表重试：共筛选出 {len(matched)} 部影片')
+    return matched
+
+
+def scan_movies_in_place(root: str) -> List[Movie]:
+    """原地重刮模式：逐目录识别全部影片，不跳过同番号多版本或同目录多文件"""
+    ignore_folder_name_pattern = re.compile('|'.join(Cfg().scanner.ignored_folder_name_pattern))
+    movies: List[Movie] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames.copy():
+            if ignore_folder_name_pattern.match(name):
+                dirnames.remove(name)
+        grouped = {}
+        for file in sorted(filenames):
+            ext = os.path.splitext(file)[1].lower()
+            if ext not in Cfg().scanner.filename_extensions:
+                continue
+            fullpath = os.path.join(dirpath, file)
+            dvdid = get_id(fullpath)
+            cid = get_cid(fullpath)
+            avid = cid if cid else dvdid
+            if avid:
+                grouped.setdefault(avid, []).append(fullpath)
+            else:
+                fail = Movie('无法识别番号')
+                fail.files = [fullpath]
+                failed_items.append(fail)
+                logger.error(f"无法提取影片番号: '{fullpath}'")
+        for avid, files in grouped.items():
+            src = guess_av_type(avid)
+            if src != 'cid':
+                mov = Movie(avid)
+            else:
+                mov = Movie(cid=avid)
+                mov.dvdid = get_id(files[0])
+            mov.files = files
+            mov.data_src = src
+            logger.debug(f'影片数据源类型: {avid}: {src} ({os.path.relpath(dirpath, root)})')
+            movies.append(mov)
+    return movies
+
+
 def scan_movies(root: str) -> List[Movie]:
     """获取文件夹内的所有影片的列表（自动探测同一文件夹内的分片）"""
+    if not Cfg().summarizer.move_files:
+        return _filter_only_ids(scan_movies_in_place(root))
     # 由于实现的限制: 
     # 1. 以数字编号最多支持10个分片，字母编号最多支持26个分片
     # 2. 允许分片间的编号有公共的前导符（如编号01, 02, 03），因为求prefix时前导符也会算进去
@@ -152,7 +202,7 @@ def scan_movies(root: str) -> List[Movie]:
         mov.data_src = src
         logger.debug(f'影片数据源类型: {avid}: {src}')
         movies.append(mov)
-    return movies
+    return _filter_only_ids(movies)
 
 
 def get_failed_when_scan():
