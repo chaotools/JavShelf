@@ -9,6 +9,18 @@ from pathlib import Path
 
 from javsp.lib import resource_path
 
+class Storage(BaseConfig):
+    state_dir: Path | None = None
+    cache_enabled: bool = False
+    cache_max_mib: NonNegativeInt = 2048
+    cache_refresh: bool = False
+
+class TranslationRuntime(BaseConfig):
+    max_inflight: PositiveInt = 1
+    idle_minutes: NonNegativeInt = 10
+    glossary_revision: str = '1'
+    model_version: str = ''
+
 class Scanner(BaseConfig):
     ignored_id_pattern: List[str]
     input_directory: Path | None = None
@@ -109,6 +121,7 @@ class UseJavDBCover(str, Enum):
 
 class Crawler(BaseConfig):
     selection: CrawlerSelect
+    strategy: Literal['fast', 'balanced', 'full'] = 'full'
     required_keys: list[MovieInfoField]
     hardworking: bool
     respect_site_avid: bool
@@ -245,4 +258,6 @@ class Cfg(BaseConfig):
     summarizer: Summarizer
     translator: Translator
     other: Other
+    storage: Storage = Field(default_factory=Storage)
+    translation_runtime: TranslationRuntime = Field(default_factory=TranslationRuntime)
     CONFIG_SOURCES=get_config_source()

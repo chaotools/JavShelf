@@ -47,6 +47,8 @@ crawler:
     cid: [fanza]
     getchu: [dl_getchu]
     gyutto: [gyutto]
+  # 抓取策略：full 精细（默认，沿用全部可用站点）/ balanced 均衡（少量主站点 + 按缺字段补抓）/ fast 极速（必要字段优先）
+  strategy: full
   # 爬虫至少要获取到哪些字段才可以视为抓取成功？
   required_keys: [cover, title]
   # 努力爬取更准确更丰富的信息（会略微增加部分站点的爬取耗时）
@@ -202,3 +204,25 @@ other:
   # 以下两项已弃用（自动更新检查已移除），保留仅为兼容旧配置文件
   check_update: true
   auto_update: false
+
+################################
+storage:
+  # 状态与缓存数据库所在目录（null 表示使用系统用户数据目录：Windows 为 %LOCALAPPDATA%/JavSP）
+  state_dir: null
+  # 是否启用本地缓存（A 阶段默认关闭）
+  cache_enabled: false
+  # 缓存容量上限（MiB，0 表示不保留缓存）
+  cache_max_mib: 2048
+  # 强制刷新：忽略已有缓存重新抓取并更新（只影响本次运行）
+  cache_refresh: false
+
+################################
+translation_runtime:
+  # 本地翻译模型最大并发请求数
+  max_inflight: 1
+  # 本地翻译服务空闲释放时间（分钟）
+  idle_minutes: 10
+  # 词典版本：修改锁定术语后手动提升，以触发重新翻译
+  glossary_revision: "1"
+  # 模型版本：模型同名更换权重时手动提升（留空表示不额外区分）
+  model_version: ""

@@ -1,5 +1,6 @@
 """与文件相关的各类功能"""
 import os
+import time
 from pathlib import Path
 import re
 import ctypes
@@ -13,6 +14,7 @@ __all__ = ['scan_movies', 'get_fmt_size', 'get_remaining_path_len', 'replace_ill
 
 
 from javsp.avid import *
+from javsp.core import events as event_mod
 from javsp.lib import re_escape
 from javsp.config import Cfg
 from javsp.datatype import Movie
@@ -111,7 +113,27 @@ def scan_movies_in_place(root: str) -> List[Movie]:
     return movies
 
 
-def scan_movies(root: str) -> List[Movie]:
+def scan_movies(root: str, events=None) -> List[Movie]:
+    """获取文件夹内的所有影片的列表（自动探测同一文件夹内的分片）"""
+    started = time.perf_counter()
+    try:
+        movies = _scan_movies(root)
+    except BaseException as e:
+        event_mod.emit_scan_finished(events, started, 'failed', error_type=type(e).__name__)
+        raise
+    if events is not None:
+        for movie in movies:
+            event_mod.ensure_movie_identity(movie)
+        failed = get_failed_when_scan()
+        for movie in failed:
+            event_mod.ensure_movie_identity(movie)
+        event_mod.emit_scan_finished(
+            events, started, 'ok',
+            movies_recognized=len(movies), files_failed=len(failed))
+    return movies
+
+
+def _scan_movies(root: str) -> List[Movie]:
     """获取文件夹内的所有影片的列表（自动探测同一文件夹内的分片）"""
     failed_items.clear()
     if not Cfg().summarizer.move_files:
