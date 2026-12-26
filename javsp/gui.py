@@ -83,6 +83,7 @@ class MainWindow(QMainWindow):
         self.done = 0
         self.failed = []
         self.failed_items = []
+        self.succeeded_ids = set()
         self.last_run = None
         self.summary = ''
         self.stop_requested = False
@@ -293,6 +294,7 @@ class MainWindow(QMainWindow):
 
         self.failed = []
         self.failed_items = []
+        self.succeeded_ids = set()
         if update_thumbs:
             mode = 'update_thumbs'
         elif fill_only:
@@ -555,6 +557,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f'共 {self.total} 部影片待更新演员头像链接…')
         if 'main INFO: 整理完成' in line or 'main INFO: 刮削完成' in line:
             self.done += 1
+            self._record_success_from_log(line)
             self._update_progress()
         m = re.search(r'整理失败 \[(.*?)\]: (.*)$', line)
         if m:
@@ -578,6 +581,20 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f'正在整理：{min(self.done, self.total)} / {self.total} 部（失败 {len(self.failed)}）')
         else:
             self.status_label.setText(f'正在整理…已完成 {self.done} 部（失败 {len(self.failed)}）')
+
+    @staticmethod
+    def _norm_id(value):
+        return str(value).strip().upper()
+
+    def _record_success_from_log(self, line):
+        """从“整理完成”日志中解析成功影片编号，供重试后准确移除对应失败项"""
+        m = re.search(r'整理完成\s*\[([^\]]+)\]', line)
+        if not m:
+            m = re.search(r'保存到:\s*(.+)$', line)
+            if m:
+                m = re.search(r'\[([^\]]+)\]', m.group(1))
+        if m:
+            self.succeeded_ids.add(self._norm_id(m.group(1)))
 
     def _record_key(self, record):
         mode = record.get('mode') or 'normal'
@@ -648,13 +665,14 @@ class MainWindow(QMainWindow):
                     merged.append(item)
             items = merged
         elif self.last_run.get('retry_ids'):
-            # 重试完成：仅移除已确认成功的旧项，保留旧项中未成功/未处理的部分
-            new_ids = {str(i.get('id')) for i in new_failed if i.get('id') is not None}
-            candidates = [item for item in old_items if str(item.get('id')) not in new_ids]
-            succeeded = self._summary_success_count()
-            if succeeded is None:
-                succeeded = max(0, self.done - len(new_failed)) if exit_code == 0 else 0
-            remaining = candidates[succeeded:] if succeeded < len(candidates) else []
+            # 重试完成：只移除日志里确认成功的旧项，未处理的旧项保留
+            succeeded = {self._norm_id(i) for i in self.succeeded_ids}
+            new_ids = {self._norm_id(i.get('id')) for i in new_failed if i.get('id') is not None}
+            remaining = [
+                item for item in old_items
+                if self._norm_id(item.get('id')) not in succeeded
+                and self._norm_id(item.get('id')) not in new_ids
+            ]
             items = new_failed + remaining
         else:
             items = new_failed

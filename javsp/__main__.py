@@ -3,6 +3,7 @@ import re
 import sys
 import json
 import time
+import shutil
 import logging
 import tempfile
 from PIL import Image
@@ -259,14 +260,24 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         if th.is_alive():
             all_info.pop(name, None)
             logger.debug(f'{name}: 抓取超时，忽略其未完成的结果')
-    # 根据抓取结果更新影片类型判定（只统计已成功完成的抓取器）
+    # 根据抓取结果更新影片类型判定（只统计成功完成、编号匹配且有有效标题的结果）
     if movie.data_src == 'cid' and movie.dvdid:
         cid_names = [i.value for i in Cfg().crawler.selection[movie.data_src]]
         normal_names = [i.value for i in Cfg().crawler.selection.normal]
-        cid_success = any(
-            name in all_info and hasattr(all_info[name], 'success')
-            for name in cid_names
-        )
+        requested_cid = str(movie.cid or '').strip().lower()
+
+        def _cid_result_ok(name):
+            info_obj = all_info.get(name)
+            if info_obj is None or not hasattr(info_obj, 'success'):
+                return False
+            if not (getattr(info_obj, 'title', None) or '').strip():
+                return False
+            found_cid = getattr(info_obj, 'cid', None)
+            if found_cid and str(found_cid).strip().lower() != requested_cid:
+                return False
+            return True
+
+        cid_success = any(_cid_result_ok(name) for name in cid_names)
         if cid_success:
             movie.dvdid = None
             all_info = {k: v for k, v in all_info.items() if k in cid_names}
@@ -601,15 +612,14 @@ def normalize_in_place_folder(movie: Movie):
     if os.path.normcase(os.path.abspath(src_dir)) == os.path.normcase(os.path.abspath(dst_dir)):
         return
     root = os.path.abspath(os.getcwd())
-    os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
     if os.path.exists(dst_dir):
-        logger.warning(f'目标文件夹已存在，保留原位置: {src_dir} -> {dst_dir}')
-        return
+        raise FileExistsError(f'目标文件夹已存在，无法改名: {dst_dir}')
+    os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
     try:
         os.rename(src_dir, dst_dir)
     except OSError as e:
         logger.warning(f'重命名影片文件夹失败: {src_dir} -> {dst_dir}: {e}')
-        return
+        raise OSError(f'重命名影片文件夹失败: {src_dir} -> {dst_dir}: {e}') from e
     logger.info(f"重命名文件夹: '{os.path.relpath(src_dir, root)}' -> '{os.path.relpath(dst_dir, root)}'")
     for attr in ('nfo_file', 'fanart_file', 'poster_file'):
         value = getattr(movie, attr)
@@ -719,9 +729,9 @@ def update_actor_thumbs(root: str):
     for movie_id, folder, nfo_file, thumb_map in tasks:
         try:
             if _update_actor_thumbs_in_nfo(nfo_file, thumb_map):
-                logger.info(f'整理完成，相关文件已保存到: {folder}\n')
+                logger.info(f'整理完成 [{movie_id}]，相关文件已保存到: {folder}\n')
             else:
-                logger.info(f'整理完成，头像链接已是最新: {folder}\n')
+                logger.info(f'整理完成 [{movie_id}]，头像链接已是最新: {folder}\n')
             success += 1
         except Exception as e:
             failed += 1
@@ -828,7 +838,7 @@ def fill_missing_fanarts(root: str):
             try:
                 future.result()
                 success += 1
-                logger.info(f'整理完成，相关文件已保存到: {folder}\n')
+                logger.info(f'整理完成 [{movie_id}]，相关文件已保存到: {folder}\n')
             except Exception as e:
                 failed += 1
                 logger.error(f'整理失败 [{movie_id}]: {e}')
@@ -912,6 +922,79 @@ def _download_pic_safely(url, dest_path):
             pass
 
 
+def _ensure_dirs(path):
+    """创建目录并返回本次新建的目录列表（从外到内），用于失败时清理空目录"""
+    abs_path = os.path.abspath(path)
+    missing = []
+    cur = abs_path
+    while cur and not os.path.exists(cur):
+        missing.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    created = []
+    for d in reversed(missing):
+        try:
+            os.makedirs(d, exist_ok=True)
+        except FileExistsError:
+            continue
+        created.append(d)
+    return created
+
+
+def _remove_empty_dirs(created):
+    for d in reversed(created or []):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
+
+def _commit_stage(stage_dir, final_dir):
+    """把临时目录里的产物提交到最终目录，返回已提交目标路径列表用于失败回滚"""
+    moved = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(stage_dir):
+            rel_dir = os.path.relpath(dirpath, stage_dir)
+            target_dir = final_dir if rel_dir == '.' else os.path.join(final_dir, rel_dir)
+            if filenames:
+                os.makedirs(target_dir, exist_ok=True)
+            for name in filenames:
+                src = os.path.join(dirpath, name)
+                dst = os.path.join(target_dir, name)
+                os.replace(src, dst)
+                moved.append(dst)
+    except Exception:
+        for dst in reversed(moved):
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        raise
+    return moved
+
+
+def _rollback_renamed_videos(movie: Movie, use_hardlink: bool):
+    """元数据提交失败时，把已移动的视频文件移回原位置"""
+    new_paths = getattr(movie, 'new_paths', None) or []
+    if len(new_paths) != len(movie.files):
+        return
+    failed = []
+    for src, dst in zip(movie.files, new_paths):
+        try:
+            if os.path.exists(dst):
+                if use_hardlink:
+                    os.remove(dst)
+                else:
+                    shutil.move(dst, src)
+        except Exception as e:
+            failed.append((src, dst, e))
+    if failed:
+        detail = '; '.join(f'"{d}" -> "{s}" 失败: {e}' for s, d, e in failed)
+        logger.error(f'回滚视频文件失败，请手动核对: {detail}')
+
+
 def RunNormalMode(all_movies):
     """普通整理模式（按 other.workers 配置并发处理多部影片）"""
     def process_movie(movie: Movie) -> Movie:
@@ -932,19 +1015,29 @@ def RunNormalMode(all_movies):
         generate_names(movie)
         if not movie.save_dir:
             raise Exception('无法按命名规则生成目标文件夹\n')
+        final_save_dir = movie.save_dir
         target_dir = getattr(movie, 'target_dir', None)
-        claimed = _claim_target_dirs(movie.save_dir, target_dir)
+        claimed = _claim_target_dirs(final_save_dir, target_dir)
+        stage_dir = None
+        created_dirs = []
         try:
             if Cfg().summarizer.move_files:
-                # 写入任何元数据前先一次性检查全部视频/分片目标以及已有元数据
+                # 写入任何内容前先一次性检查全部视频/分片目标以及已有文件
                 movie.check_rename_targets()
-                if os.path.isdir(movie.save_dir):
-                    for name in os.listdir(movie.save_dir):
-                        if name.lower().endswith(('.nfo', '.json')):
-                            raise FileExistsError(f'目标位置已存在元数据文件: {os.path.join(movie.save_dir, name)}')
-            elif target_dir and os.path.normcase(os.path.abspath(target_dir)) != os.path.normcase(os.path.abspath(movie.save_dir)) and os.path.exists(target_dir):
-                raise FileExistsError(f'目标文件夹已存在: {target_dir}')
-            os.makedirs(movie.save_dir, exist_ok=True)
+                if os.path.isdir(final_save_dir) and os.listdir(final_save_dir):
+                    raise FileExistsError(f'目标文件夹已存在内容，无法整理: {final_save_dir}')
+                final_parent = os.path.dirname(os.path.abspath(final_save_dir)) or os.getcwd()
+                created_dirs.extend(_ensure_dirs(final_parent))
+                # 在目标同一文件系统下准备独立临时目录，全部产物校验通过后再提交
+                stage_dir = tempfile.mkdtemp(prefix='.javsp_stage_', dir=final_parent)
+                movie.save_dir = stage_dir
+                movie.nfo_file = os.path.join(stage_dir, os.path.basename(movie.nfo_file))
+                movie.fanart_file = os.path.join(stage_dir, os.path.basename(movie.fanart_file))
+                movie.poster_file = os.path.join(stage_dir, os.path.basename(movie.poster_file))
+            else:
+                if target_dir and os.path.normcase(os.path.abspath(target_dir)) != os.path.normcase(os.path.abspath(movie.save_dir)) and os.path.exists(target_dir):
+                    raise FileExistsError(f'目标文件夹已存在: {target_dir}')
+                os.makedirs(movie.save_dir, exist_ok=True)
 
             if Cfg().summarizer.cover.highres:
                 cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
@@ -966,39 +1059,68 @@ def RunNormalMode(all_movies):
 
             if Cfg().summarizer.extra_fanarts.enabled:
                 scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
+                failed_fanarts = 0
+                total_fanarts = 0
                 if movie.info.preview_pics:
                     extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
                     os.makedirs(extrafanartdir, exist_ok=True)
                     for (i, pic_url) in enumerate(movie.info.preview_pics):
+                        total_fanarts += 1
                         ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
                         fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
                         try:
-                            info = download(pic_url, fanart_destination)
-                            if valid_pic(fanart_destination):
+                            info = _download_pic_safely(pic_url, fanart_destination)
+                            if info is not None:
                                 filesize = get_fmt_size(fanart_destination)
                                 width, height = get_pic_size(fanart_destination)
                                 elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
                                 speed = get_fmt_size(info['rate'] or 0) + '/s'
                                 logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
                             else:
-                                logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效）")
+                                failed_fanarts += 1
+                                logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效），保留原有图片")
                         except Exception as e:
-                            logger.warning(f"下载剧照{i}: {pic_url}失败: {e}")
+                            failed_fanarts += 1
+                            logger.warning(f"下载剧照{i}: {pic_url}失败: {e}，保留原有图片")
                         if scrape_interval > 0:
                             time.sleep(scrape_interval)
+                if failed_fanarts:
+                    logger.warning(f'剧照下载失败 {failed_fanarts}/{total_fanarts} 张')
 
             write_nfo(movie.info, movie.nfo_file)
             write_movie_json(movie, os.path.splitext(movie.nfo_file)[0] + '.json')
             if Cfg().summarizer.move_files:
-                movie.rename_files(Cfg().summarizer.path.hard_link)
-                logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
+                rel_nfo = os.path.relpath(movie.nfo_file, stage_dir)
+                rel_fanart = os.path.relpath(movie.fanart_file, stage_dir)
+                rel_poster = os.path.relpath(movie.poster_file, stage_dir)
+                movie.save_dir = final_save_dir
+                movie.nfo_file = os.path.join(final_save_dir, rel_nfo)
+                movie.fanart_file = os.path.join(final_save_dir, rel_fanart)
+                movie.poster_file = os.path.join(final_save_dir, rel_poster)
+                created_dirs.extend(_ensure_dirs(os.path.abspath(final_save_dir)))
+                use_hardlink = Cfg().summarizer.path.hard_link
+                movie.rename_files(use_hardlink)
+                try:
+                    _commit_stage(stage_dir, os.path.abspath(final_save_dir))
+                except Exception:
+                    _rollback_renamed_videos(movie, use_hardlink)
+                    raise
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                stage_dir = None
+                created_dirs = []
+                logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
             else:
                 normalize_in_place_folder(movie)
-                logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
+                logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
 
             if Cfg().crawler.sleep_after_scraping > Duration(0):
                 time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
             return movie
+        except Exception:
+            if stage_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            _remove_empty_dirs(created_dirs)
+            raise
         finally:
             _release_target_dirs(claimed)
 

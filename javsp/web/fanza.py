@@ -81,7 +81,8 @@ def parse_data(movie: MovieInfo):
     r0 = request.get(default_url, delay_raise=True)
     if r0.status_code == 404:
         urls = get_urls_of_cid(movie.cid)
-        for d in urls:
+        parsed = False
+        for idx, d in enumerate(urls):
             func_name = f"parse_{d['type']}_page"
             if func_name in globals():
                 parse_func = globals()[func_name]
@@ -93,17 +94,26 @@ def parse_data(movie: MovieInfo):
             try:
                 parse_func(movie, html)
                 if (movie.cid or '').strip().lower() != (requested_cid or '').strip().lower():
-                    raise ValueError(f'详情页cid与请求不一致: {movie.cid} != {requested_cid}')
+                    raise WebsiteError(f'FANZA详情页cid与请求不一致: {movie.cid} != {requested_cid}')
                 movie.url = d['url']
+                parsed = True
                 break
-            except:
+            except Exception:
                 logger.debug(f"Fail to parse {d['url']}", exc_info=True)
-                if d is urls[-1]:
-                    logger.warning(f"在fanza查找到的cid={movie.cid}的影片页面均解析失败")
+                if idx == len(urls) - 1:
+                    logger.warning(f"在fanza查找到的cid={requested_cid}的影片页面均解析失败")
                     raise
+        if not parsed:
+            logger.warning(f"在fanza搜索到的cid={requested_cid}的结果均无可解析页面")
+            raise MovieNotFoundError(__name__, requested_cid)
     else:
         html = resp2html_wrapper(r0)
         parse_videoa_page(movie, html)
+        if (movie.cid or '').strip().lower() != (requested_cid or '').strip().lower():
+            # 恢复请求的cid，避免错误结果参与命名或汇总
+            found_cid = movie.cid
+            movie.cid = requested_cid
+            raise WebsiteError(f'FANZA详情页cid与请求不一致: {found_cid} != {requested_cid}')
         movie.url = default_url
 
 
