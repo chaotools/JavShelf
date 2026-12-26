@@ -73,7 +73,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 - 翻译引擎关闭；`extra_fanarts` 关闭；`move_files=true`；`minimum_size=0`；站点重试次数 `small_batch` 为 3、`fault_injection` 为 2。
 - 采集内容：版本、配置摘要、总耗时、请求计数（站点/下载/翻译）、站点结果统计与失败类型、产物字段、规范化文件清单（相对路径、大小、sha256、硬链接组）。
 - 记录文件：`records.jsonl`（一行一条纪录）、`summary.md`（汇总表）、`manifests/*.json`（文件清单）。
-- 分段耗时 `stages_ms` 目前全部为 `null`，由 A02 的结构化事件补齐。
+- 分段耗时 `stages_ms` 在 A01 采集时留空；自 A02 起由结构化事件汇总填充：`scan`/`crawl`/`summary`/`translate`/`download`/`process`/`commit` 为各任务同阶段耗时之和，`finish` 为批次总耗时。
 
 ## 4. 基线结果
 
@@ -112,7 +112,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ### 记录与清单结构
 
-`records.jsonl` 每行包含：`run_id`、`scenario`、`repeat`、`versions`、`config`、`duration_ms`、`stages_ms`（全部 `null`）、`requests`、`crawler_stats`、`failures`、`failure_types`、`artifacts`（完成/期望数、清单计数、字节数、硬链接组数、清单文件与摘要、`fields_sha256`、按影片整理的 `fields`）。
+`records.jsonl` 每行包含：`run_id`、`scenario`、`repeat`、`versions`、`config`、`duration_ms`、`stages_ms`（A01 时为 `null`，A02 起为事件汇总的阶段耗时）、`requests`、`crawler_stats`、`failures`、`failure_types`、`artifacts`（完成/期望数、清单计数、字节数、硬链接组数、清单文件与摘要、`fields_sha256`、按影片整理的 `fields`）。
 
 规范化清单 `manifests/<run_id>.json` 只描述文件本身，不含 `workers` 等配置元数据：`counts`、`total_bytes`、`physical_bytes`、`hardlink_groups`、`entries`（按相对路径排序，路径使用 `/` 分隔，含 `kind`、`size`、`sha256`）。
 
@@ -121,7 +121,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 - 同一机器、同一环境重跑：清单文件与 `records.jsonl` 除 `duration_ms` 外应逐字段一致；`manifest_sha256` 与 `fields_sha256` 必须完全相同。`unittest/offline/test_bench_baseline.py` 中的 `test_benchmark_rerun_is_reproducible` 覆盖该检查。
 - 不同 `workers`（1/3/8，普通移动模式）生成的清单与字段摘要必须一致，当前基线满足该条件。
 - 后续任务比较时：功能回归以「原有 10 个测试文件 122 通过、0 失败、0 跳过」为下限，不得新增未解释的失败、跳过或字段/清单变化；耗时允许同机波动，需记录中位数与范围。
-- 分段耗时在 A02 事件落地后补入 `stages_ms`；缓存命中、字段覆盖、恢复与压力组分别随 A04/A05、C04/C05、B04/B06、C02 落地后再补充基线。
+- 分段耗时已由 A02 事件填充；缓存命中、字段覆盖、恢复与压力组分别随 A04/A05、C04/C05、B04/B06、C02 落地后再补充基线。
 
 ## 6. 已知限制
 

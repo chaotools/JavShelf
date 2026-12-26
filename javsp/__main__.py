@@ -146,6 +146,7 @@ def setup_logging():
 
 
 from javsp.lib import resource_path
+from javsp.core import events as event_mod
 from javsp.nfo import write_nfo, write_movie_json, _atomic_write_text
 from javsp.file import *
 from javsp.func import *
@@ -182,8 +183,19 @@ def import_crawlers():
 
 
 # 爬虫是IO密集型任务，可以通过多线程提升效率
-def parallel_crawler(movie: Movie, tqdm_bar=None):
+def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
     """使用多线程抓取不同网站的数据"""
+    if events is None:
+        events = getattr(movie, '_event_log', None)
+    active = threading.Event()
+    active.set()
+
+    def _emit_site(event_name, site_name, status, attempt, started_at, error_type=None):
+        if events is None or not active.is_set():
+            return
+        elapsed = None if started_at is None else (time.perf_counter() - started_at) * 1000.0
+        event_mod.emit_site(events, movie, site_name, event_name, status, attempt, elapsed, error_type)
+
     def _new_attempt_info(template: MovieInfo) -> MovieInfo:
         """按原始编号构建独立对象，避免失败尝试的残留字段影响重试"""
         if template.cid and template.dvdid:
@@ -201,9 +213,12 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         site_name = site or crawler_name
         if _crawler_is_disabled(site_name):
             _crawler_record(site_name, 'skipped')
+            _emit_site('site_finished', site_name, 'skipped', 0, None)
             return
         attempts = max(1, int(retry))
         for cnt in range(attempts):
+            attempt_no = cnt + 1
+            attempt_started = time.perf_counter()
             attempt_info = _new_attempt_info(info)
             try:
                 parser(attempt_info)
@@ -215,18 +230,22 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
                 _crawler_success(site_name)
                 if isinstance(tqdm_bar, tqdm):
                     tqdm_bar.set_description(f'{crawler_name}: 抓取完成')
+                _emit_site('site_finished', site_name, 'success', attempt_no, attempt_started)
                 break
             except MovieNotFoundError as e:
                 logger.debug(e)
                 _crawler_success(site_name, 'not_found')
+                _emit_site('site_finished', site_name, 'not_found', attempt_no, attempt_started, type(e).__name__)
                 break
             except MovieDuplicateError as e:
                 logger.exception(e)
                 _crawler_success(site_name, 'duplicate')
+                _emit_site('site_finished', site_name, 'duplicate', attempt_no, attempt_started, type(e).__name__)
                 break
             except (SiteBlocked, SitePermissionError, CredentialError) as e:
                 logger.error(e)
                 _crawler_failure(site_name, 'blocked')
+                _emit_site('site_finished', site_name, 'blocked', attempt_no, attempt_started, type(e).__name__)
                 break
             except requests.exceptions.RequestException as e:
                 logger.debug(f'{crawler_name}: 网络错误，正在重试 ({cnt+1}/{attempts}): \n{repr(e)}')
@@ -234,9 +253,13 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
                     tqdm_bar.set_description(f'{crawler_name}: 网络错误，正在重试')
                 if cnt + 1 >= attempts:
                     _crawler_failure(site_name, 'network_error')
+                    _emit_site('site_finished', site_name, 'network_error', attempt_no, attempt_started, type(e).__name__)
+                else:
+                    _emit_site('site_retry', site_name, 'retry', attempt_no, attempt_started, type(e).__name__)
             except Exception as e:
                 logger.exception(e)
                 _crawler_record(site_name, 'error')
+                _emit_site('site_finished', site_name, 'error', attempt_no, attempt_started, type(e).__name__)
                 break
 
     # 根据影片的数据源获取对应的抓取器
@@ -274,6 +297,7 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         remaining = deadline - time.monotonic()
         if remaining > 0:
             th.join(timeout=remaining)
+    active.clear()  # 超时后仍在运行的线程不再追加本轮事件
     for th, name in thread_pool:
         if th.is_alive():
             all_info.pop(name, None)
@@ -590,6 +614,8 @@ def reviewMovieID(all_movies, root):
                 new_movie = Movie(s)
                 new_movie.data_src = 'normal'
                 new_movie.files = movie.files
+            new_movie.item_id = getattr(movie, 'item_id', None)
+            new_movie.part_ids = list(getattr(movie, 'part_ids', None) or [])
             all_movies[i-1] = new_movie
             new_id = repr(new_movie)[7:-2]
             logger.info(f"已更正影片番号: {','.join(relpaths)}: {id} -> {new_id}")
@@ -1145,8 +1171,11 @@ def _rollback_renamed_videos(movie: Movie, use_hardlink: bool):
         logger.error('回滚视频文件失败，请手动核对: ' + '; '.join(conflicts))
 
 
-def RunNormalMode(all_movies):
+def RunNormalMode(all_movies, events=None):
     """普通整理模式（按 other.workers 配置并发处理多部影片）"""
+    if events is None:
+        events = event_mod.current_log() or event_mod.new_event_log()
+
     def process_movie(movie: Movie) -> Movie:
         """整理单部影片的完整流程，失败时抛出异常由调用方捕获"""
         filenames = [os.path.split(i)[1] for i in movie.files]
@@ -1155,13 +1184,43 @@ def RunNormalMode(all_movies):
             conflict = _in_place_folder_conflict(movie)
             if conflict:
                 raise Exception(f'原地重刮目录存在冲突，已跳过: {conflict}')
-        all_info = parallel_crawler(movie)
+
+        crawl_started = time.perf_counter()
+        movie._event_log = events
+        try:
+            all_info = parallel_crawler(movie)
+        except BaseException as e:
+            event_mod.emit_stage(events, movie, 'crawl', crawl_started, 'failed', error_type=type(e).__name__)
+            raise
+        finally:
+            movie.__dict__.pop('_event_log', None)
         if not all_info:
+            event_mod.emit_stage(events, movie, 'crawl', crawl_started, 'failed', sites_ok=0)
             raise Exception(f'为其配置的{len(Cfg().crawler.selection[movie.data_src])}个抓取器均未获取到影片信息\n')
-        if not info_summary(movie, all_info):
+        event_mod.emit_stage(events, movie, 'crawl', crawl_started, 'ok', sites_ok=len(all_info))
+
+        summary_started = time.perf_counter()
+        try:
+            summarized = info_summary(movie, all_info)
+        except BaseException as e:
+            event_mod.emit_stage(events, movie, 'summary', summary_started, 'failed', error_type=type(e).__name__)
+            raise
+        if not summarized:
+            event_mod.emit_stage(events, movie, 'summary', summary_started, 'failed')
             raise Exception('汇总影片信息失败\n')
+        event_mod.emit_stage(events, movie, 'summary', summary_started, 'ok')
+
+        translate_started = time.perf_counter()
         if Cfg().translator.engine:
-            translate_movie_info(movie.info)
+            try:
+                translate_movie_info(movie.info)
+            except BaseException as e:
+                event_mod.emit_stage(events, movie, 'translate', translate_started, 'failed', error_type=type(e).__name__)
+                raise
+            event_mod.emit_stage(events, movie, 'translate', translate_started, 'ok')
+        else:
+            event_mod.emit_stage(events, movie, 'translate', translate_started, 'skipped')
+
         generate_names(movie)
         if not movie.save_dir:
             raise Exception('无法按命名规则生成目标文件夹\n')
@@ -1189,92 +1248,119 @@ def RunNormalMode(all_movies):
                     raise FileExistsError(f'目标文件夹已存在: {target_dir}')
                 os.makedirs(movie.save_dir, exist_ok=True)
 
-            if Cfg().summarizer.cover.highres:
-                cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
-            else:
-                cover_dl = download_cover(movie.info.covers, movie.fanart_file)
-            if not cover_dl:
-                raise Exception('下载封面图片失败\n')
-            cover, pic_path = cover_dl
-            # 确保实际下载的封面的url与即将写入到movie.info中的一致
-            if cover != movie.info.cover:
-                movie.info.cover = cover
-            # 根据实际下载的封面的格式更新fanart/poster等图片的文件名
-            if pic_path != movie.fanart_file:
-                movie.fanart_file = pic_path
-                actual_ext = os.path.splitext(pic_path)[1]
-                movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
+            download_started = time.perf_counter()
+            try:
+                if Cfg().summarizer.cover.highres:
+                    cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
+                else:
+                    cover_dl = download_cover(movie.info.covers, movie.fanart_file)
+                if not cover_dl:
+                    raise Exception('下载封面图片失败\n')
+                cover, pic_path = cover_dl
+                # 确保实际下载的封面的url与即将写入到movie.info中的一致
+                if cover != movie.info.cover:
+                    movie.info.cover = cover
+                # 根据实际下载的封面的格式更新fanart/poster等图片的文件名
+                if pic_path != movie.fanart_file:
+                    movie.fanart_file = pic_path
+                    actual_ext = os.path.splitext(pic_path)[1]
+                    movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
+            except BaseException as e:
+                event_mod.emit_stage(events, movie, 'download', download_started, 'failed', error_type=type(e).__name__)
+                raise
+            event_mod.emit_stage(events, movie, 'download', download_started, 'ok', phase='cover')
 
-            process_poster(movie)
+            process_started = time.perf_counter()
+            try:
+                process_poster(movie)
+            except BaseException as e:
+                event_mod.emit_stage(events, movie, 'process', process_started, 'failed', error_type=type(e).__name__)
+                raise
+            event_mod.emit_stage(events, movie, 'process', process_started, 'ok')
 
             if Cfg().summarizer.extra_fanarts.enabled:
-                scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
-                failed_fanarts = 0
-                total_fanarts = 0
-                if movie.info.preview_pics:
-                    extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
-                    os.makedirs(extrafanartdir, exist_ok=True)
-                    for (i, pic_url) in enumerate(movie.info.preview_pics):
-                        total_fanarts += 1
-                        ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
-                        fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
-                        try:
-                            info = _download_pic_safely(pic_url, fanart_destination)
-                            if info is not None:
-                                filesize = get_fmt_size(fanart_destination)
-                                width, height = get_pic_size(fanart_destination)
-                                elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
-                                speed = get_fmt_size(info['rate'] or 0) + '/s'
-                                logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
-                            else:
-                                failed_fanarts += 1
-                                logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效），保留原有图片")
-                        except Exception as e:
-                            failed_fanarts += 1
-                            logger.warning(f"下载剧照{i}: {pic_url}失败: {e}，保留原有图片")
-                        if scrape_interval > 0:
-                            time.sleep(scrape_interval)
-                if failed_fanarts:
-                    logger.warning(f'剧照下载失败 {failed_fanarts}/{total_fanarts} 张')
-
-            write_nfo(movie.info, movie.nfo_file)
-            write_movie_json(movie, os.path.splitext(movie.nfo_file)[0] + '.json')
-            if Cfg().summarizer.move_files:
-                rel_nfo = os.path.relpath(movie.nfo_file, stage_dir)
-                rel_fanart = os.path.relpath(movie.fanart_file, stage_dir)
-                rel_poster = os.path.relpath(movie.poster_file, stage_dir)
-                rel_json = os.path.relpath(os.path.splitext(movie.nfo_file)[0] + '.json', stage_dir)
-                required_rel = (rel_nfo, rel_fanart, rel_poster, rel_json)
-                missing_stage = [rel for rel in required_rel if not os.path.isfile(os.path.join(stage_dir, rel))]
-                if missing_stage:
-                    raise RuntimeError('临时目录缺少必要产物: ' + ', '.join(missing_stage))
-                movie.save_dir = final_save_dir
-                movie.nfo_file = os.path.join(final_save_dir, rel_nfo)
-                movie.fanart_file = os.path.join(final_save_dir, rel_fanart)
-                movie.poster_file = os.path.join(final_save_dir, rel_poster)
-                final_abs = os.path.abspath(final_save_dir)
-                created_dirs.extend(_ensure_dirs(final_abs))
-                use_hardlink = Cfg().summarizer.path.hard_link
-                movie.rename_files(use_hardlink)
+                fanart_started = time.perf_counter()
                 try:
-                    moved = _commit_stage(stage_dir, final_abs)
-                    missing_final = [rel for rel in required_rel if not os.path.isfile(os.path.join(final_abs, rel))]
-                    if missing_final:
-                        kept = _remove_published_files(moved)
-                        if kept:
-                            logger.warning('清理提交产物时发现目标已被其他程序替换，保留现场: ' + '; '.join(kept))
-                        raise RuntimeError('提交后缺少必要产物: ' + ', '.join(missing_final))
-                except Exception:
-                    _rollback_renamed_videos(movie, use_hardlink)
+                    scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
+                    failed_fanarts = 0
+                    total_fanarts = 0
+                    if movie.info.preview_pics:
+                        extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
+                        os.makedirs(extrafanartdir, exist_ok=True)
+                        for (i, pic_url) in enumerate(movie.info.preview_pics):
+                            total_fanarts += 1
+                            ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
+                            fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
+                            try:
+                                info = _download_pic_safely(pic_url, fanart_destination)
+                                if info is not None:
+                                    filesize = get_fmt_size(fanart_destination)
+                                    width, height = get_pic_size(fanart_destination)
+                                    elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
+                                    speed = get_fmt_size(info['rate'] or 0) + '/s'
+                                    logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
+                                else:
+                                    failed_fanarts += 1
+                                    logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效），保留原有图片")
+                            except Exception as e:
+                                failed_fanarts += 1
+                                logger.warning(f"下载剧照{i}: {pic_url}失败: {e}，保留原有图片")
+                            if scrape_interval > 0:
+                                time.sleep(scrape_interval)
+                    if failed_fanarts:
+                        logger.warning(f'剧照下载失败 {failed_fanarts}/{total_fanarts} 张')
+                        event_mod.emit_warning(events, movie, 'download', 'fanart_download_failed',
+                                               failed=failed_fanarts, total=total_fanarts)
+                except BaseException as e:
+                    event_mod.emit_stage(events, movie, 'download', fanart_started, 'failed', error_type=type(e).__name__)
                     raise
-                _cleanup_empty_source_dir(movie)
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                stage_dir = None
-                created_dirs = []
-                logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
-            else:
-                normalize_in_place_folder(movie)
-                logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
+                event_mod.emit_stage(events, movie, 'download', fanart_started, 'ok', phase='fanarts',
+                                     fanarts_total=total_fanarts, fanarts_failed=failed_fanarts)
+
+            commit_started = time.perf_counter()
+            try:
+                write_nfo(movie.info, movie.nfo_file)
+                write_movie_json(movie, os.path.splitext(movie.nfo_file)[0] + '.json')
+                if Cfg().summarizer.move_files:
+                    rel_nfo = os.path.relpath(movie.nfo_file, stage_dir)
+                    rel_fanart = os.path.relpath(movie.fanart_file, stage_dir)
+                    rel_poster = os.path.relpath(movie.poster_file, stage_dir)
+                    rel_json = os.path.relpath(os.path.splitext(movie.nfo_file)[0] + '.json', stage_dir)
+                    required_rel = (rel_nfo, rel_fanart, rel_poster, rel_json)
+                    missing_stage = [rel for rel in required_rel if not os.path.isfile(os.path.join(stage_dir, rel))]
+                    if missing_stage:
+                        raise RuntimeError('临时目录缺少必要产物: ' + ', '.join(missing_stage))
+                    movie.save_dir = final_save_dir
+                    movie.nfo_file = os.path.join(final_save_dir, rel_nfo)
+                    movie.fanart_file = os.path.join(final_save_dir, rel_fanart)
+                    movie.poster_file = os.path.join(final_save_dir, rel_poster)
+                    final_abs = os.path.abspath(final_save_dir)
+                    created_dirs.extend(_ensure_dirs(final_abs))
+                    use_hardlink = Cfg().summarizer.path.hard_link
+                    movie.rename_files(use_hardlink)
+                    try:
+                        moved = _commit_stage(stage_dir, final_abs)
+                        missing_final = [rel for rel in required_rel if not os.path.isfile(os.path.join(final_abs, rel))]
+                        if missing_final:
+                            kept = _remove_published_files(moved)
+                            if kept:
+                                logger.warning('清理提交产物时发现目标已被其他程序替换，保留现场: ' + '; '.join(kept))
+                            raise RuntimeError('提交后缺少必要产物: ' + ', '.join(missing_final))
+                    except Exception:
+                        _rollback_renamed_videos(movie, use_hardlink)
+                        raise
+                    _cleanup_empty_source_dir(movie)
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    stage_dir = None
+                    created_dirs = []
+                    logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
+                else:
+                    normalize_in_place_folder(movie)
+                    logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
+            except BaseException as e:
+                event_mod.emit_stage(events, movie, 'commit', commit_started, 'failed', error_type=type(e).__name__)
+                raise
+            event_mod.emit_stage(events, movie, 'commit', commit_started, 'ok')
 
             if Cfg().crawler.sleep_after_scraping > Duration(0):
                 time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
@@ -1287,45 +1373,81 @@ def RunNormalMode(all_movies):
         finally:
             _release_target_dirs(claimed)
 
-    reset_crawler_stats()
-    with _TARGET_CLAIMS_LOCK:
-        _TARGET_CLAIMS.clear()
-    total = len(all_movies)
-    if total == 0:
-        logger.info('整理结束: 成功 0 部, 失败 0 部')
-        return []
-    workers = max(1, min(int(Cfg().other.workers), total))
-    return_movies = []
-    bar = tqdm(total=total, desc='整理影片', ascii=True, leave=False)
+    def run_job(movie: Movie) -> Movie:
+        event_mod.emit_job(events, movie, 'job_started', status='running')
+        started = time.perf_counter()
+        try:
+            result = process_movie(movie)
+        except BaseException as e:
+            status = 'cancelled' if isinstance(e, KeyboardInterrupt) else 'failed'
+            event_mod.emit_job(events, movie, 'job_finished', status=status,
+                               elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                               error_type=type(e).__name__)
+            raise
+        event_mod.emit_job(events, movie, 'job_finished', status='succeeded',
+                           elapsed_ms=(time.perf_counter() - started) * 1000.0)
+        return result
+
     try:
-        if workers == 1:
-            for movie in all_movies:
-                try:
-                    return_movies.append(process_movie(movie))
-                except Exception as e:
-                    logger.debug(e, exc_info=True)
-                    logger.error(f"整理失败 [{movie.dvdid or movie.cid}]: {e}")
-                finally:
-                    bar.update(1)
-        else:
-            logger.info(f'并发整理: {workers} 个线程同时处理 {total} 部影片')
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_movie = {executor.submit(process_movie, movie): movie for movie in all_movies}
-                for future in as_completed(future_to_movie):
-                    movie = future_to_movie[future]
+        reset_crawler_stats()
+        with _TARGET_CLAIMS_LOCK:
+            _TARGET_CLAIMS.clear()
+        total = len(all_movies)
+        events.start_run(movies_total=total)
+        for movie in all_movies:
+            event_mod.assign_job_identity(movie, events.run_id)
+            event_mod.emit_job(events, movie, 'job_queued', status='queued')
+        if total == 0:
+            logger.info('整理结束: 成功 0 部, 失败 0 部')
+            events.finish_run('succeeded', jobs_total=0, jobs_succeeded=0, jobs_failed=0,
+                              jobs_partial=0, jobs_cancelled=0)
+            return []
+        workers = max(1, min(int(Cfg().other.workers), total))
+        return_movies = []
+        bar = tqdm(total=total, desc='整理影片', ascii=True, leave=False)
+        try:
+            if workers == 1:
+                for movie in all_movies:
                     try:
-                        return_movies.append(future.result())
+                        return_movies.append(run_job(movie))
                     except Exception as e:
                         logger.debug(e, exc_info=True)
                         logger.error(f"整理失败 [{movie.dvdid or movie.cid}]: {e}")
                     finally:
                         bar.update(1)
+            else:
+                logger.info(f'并发整理: {workers} 个线程同时处理 {total} 部影片')
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    future_to_movie = {executor.submit(run_job, movie): movie for movie in all_movies}
+                    for future in as_completed(future_to_movie):
+                        movie = future_to_movie[future]
+                        try:
+                            return_movies.append(future.result())
+                        except Exception as e:
+                            logger.debug(e, exc_info=True)
+                            logger.error(f"整理失败 [{movie.dvdid or movie.cid}]: {e}")
+                        finally:
+                            bar.update(1)
+        finally:
+            bar.close()
+        failed_count = total - len(return_movies)
+        logger.info(f'整理结束: 成功 {len(return_movies)} 部, 失败 {failed_count} 部')
+        log_crawler_stats()
+        succeeded = len(return_movies)
+        if failed_count == 0:
+            run_status = 'succeeded'
+        elif succeeded == 0:
+            run_status = 'failed'
+        else:
+            run_status = 'partial'
+        events.finish_run(run_status, jobs_total=total, jobs_succeeded=succeeded,
+                          jobs_failed=failed_count, jobs_partial=0, jobs_cancelled=0)
+        return return_movies
+    except BaseException as e:
+        events.finish_run('failed', error_type=type(e).__name__)
+        raise
     finally:
-        bar.close()
-    failed_count = total - len(return_movies)
-    logger.info(f'整理结束: 成功 {len(return_movies)} 部, 失败 {failed_count} 部')
-    log_crawler_stats()
-    return return_movies
+        events.close()
 
 
 def rename_actress_dirs(root):
@@ -1471,20 +1593,38 @@ def entry():
         sys.exit(0 if failed == 0 else 1)
     # 导入抓取器，必须在chdir之前
     import_crawlers()
-    os.chdir(root)
+    # 事件文件路径按启动目录解析（与 JavSP.log 一致），必须在 chdir(root) 之前创建
+    session = event_mod.new_event_log()
+    previous_log = event_mod.activate_log(session)
+    try:
+        session.start_run()
+        os.chdir(root)
 
-    print(f'扫描影片文件...')
-    recognized = scan_movies(root)
-    failed = get_failed_when_scan()
-    movies = recognized + failed if Cfg().scanner.manual else recognized
-    if failed and not Cfg().scanner.manual:
-        logger.warning(f'有 {len(failed)} 个文件无法识别番号，已跳过')
-    error_exit(movies, '未找到影片文件')
-    logger.info(f'扫描影片文件：共识别 {len(recognized)} 部影片，{len(failed)} 个文件无法识别番号')
-    if Cfg().scanner.manual:
-        reviewMovieID(movies, root)
-    processed = RunNormalMode(movies)
-    sys.exit(0 if processed else 1)
+        print(f'扫描影片文件...')
+        recognized = scan_movies(root, events=session)
+        failed = get_failed_when_scan()
+        movies = recognized + failed if Cfg().scanner.manual else recognized
+        if failed and not Cfg().scanner.manual:
+            logger.warning(f'有 {len(failed)} 个文件无法识别番号，已跳过')
+        if not movies:
+            logger.error('未找到影片文件')
+            session.finish_run('failed', jobs_total=0, jobs_succeeded=0, jobs_failed=0,
+                               jobs_partial=0, jobs_cancelled=0)
+            sys.exit(1)
+        logger.info(f'扫描影片文件：共识别 {len(recognized)} 部影片，{len(failed)} 个文件无法识别番号')
+        if Cfg().scanner.manual:
+            reviewMovieID(movies, root)
+        processed = RunNormalMode(movies)
+        session.finish_run('succeeded' if processed else 'failed')
+        sys.exit(0 if processed else 1)
+    except SystemExit:
+        raise
+    except BaseException as e:
+        session.finish_run('failed', error_type=type(e).__name__)
+        raise
+    finally:
+        session.close()
+        event_mod.deactivate_log(previous_log)
 
 if __name__ == "__main__":
     entry()

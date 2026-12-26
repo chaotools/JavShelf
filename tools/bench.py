@@ -475,9 +475,32 @@ def _collect_versions():
     }
 
 
+def _stage_timings(events):
+    """按 A02 结构化事件汇总分段耗时：前 7 段为各 job 同阶段耗时之和，finish 为批次总耗时"""
+    totals = {stage: 0.0 for stage in STAGES if stage != 'finish'}
+    seen = set()
+    finish = None
+    for event in events:
+        stage = event.get('stage')
+        name = event.get('event')
+        if name == 'stage_finished' and stage in totals:
+            totals[stage] += float(event.get('elapsed_ms') or 0.0)
+            seen.add(stage)
+        elif name == 'run_finished':
+            finish = event.get('elapsed_ms')
+    result = {}
+    for stage in STAGES:
+        if stage == 'finish':
+            result[stage] = round(float(finish), 3) if finish is not None else None
+        else:
+            result[stage] = round(totals[stage], 3) if stage in seen else None
+    return result
+
+
 def _run_variant(variant: Variant, repeat_index: int, versions: dict):
     from javsp import __main__ as javsp_main
     from javsp.config import Cfg, CrawlerID
+    from javsp.core import events as event_mod
     from javsp.file import scan_movies
 
     with tempfile.TemporaryDirectory(prefix='javsp_bench_') as tmp:
@@ -510,14 +533,18 @@ def _run_variant(variant: Variant, repeat_index: int, versions: dict):
                     _no_sleep(), \
                     _patched_attr(javsp_main, 'download', fake_download), \
                     _patched_attr(javsp_main, 'tqdm', _SilentTqdm):
+                event_log = event_mod.EventLog()
+                event_log.start_run()
                 start = time.perf_counter()
                 try:
-                    movies = scan_movies(str(sandbox))
-                    completed = javsp_main.RunNormalMode(movies)
+                    movies = scan_movies(str(sandbox), events=event_log)
+                    completed = javsp_main.RunNormalMode(movies, events=event_log)
                 finally:
                     duration_ms = (time.perf_counter() - start) * 1000.0
                     crawler_stats = _snapshot_crawler_stats()
                     javsp_main.reset_crawler_stats()
+                stages_ms = _stage_timings(event_log.events)
+                event_log.close()
                 manifest = _build_manifest(sandbox, cfg.scanner.filename_extensions)
                 fields = _extract_fields(completed)
                 failures = _extract_failures(recorder.error_logs, sandbox)
@@ -541,7 +568,7 @@ def _run_variant(variant: Variant, repeat_index: int, versions: dict):
             'versions': versions,
             'config': config_summary,
             'duration_ms': round(duration_ms, 3),
-            'stages_ms': {stage: None for stage in STAGES},
+            'stages_ms': stages_ms,
             'requests': {
                 'total': sum(crawler_counts.values()) + download_count,
                 'crawler': crawler_counts,

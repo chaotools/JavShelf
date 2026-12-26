@@ -26,10 +26,11 @@ def _load_bench():
 bench = _load_bench()
 
 
-def _without_duration(records):
+def _without_timing(records):
     cleaned = copy.deepcopy(records)
     for record in cleaned:
         record.pop('duration_ms', None)
+        record.pop('stages_ms', None)
     return cleaned
 
 
@@ -61,7 +62,7 @@ def test_benchmark_rerun_is_reproducible(tmp_path):
     result_b = bench.run_benchmark(out_dir=out_b, **kwargs)
 
     assert len(result_a['records']) == 4
-    assert _without_duration(result_a['records']) == _without_duration(result_b['records'])
+    assert _without_timing(result_a['records']) == _without_timing(result_b['records'])
     for record in result_a['records']:
         manifest_name = Path(record['artifacts']['manifest_file']).name
         manifest_a = (out_a / 'manifests' / manifest_name).read_bytes()
@@ -105,7 +106,11 @@ def test_small_batch_contract(tmp_path):
     }
     assert normal['artifacts']['hardlink_group_count'] == 0
     assert normal['artifacts']['physical_bytes'] == normal['artifacts']['total_bytes']
-    assert all(value is None for value in normal['stages_ms'].values())
+    assert set(normal['stages_ms']) == {
+        'scan', 'crawl', 'summary', 'translate', 'download', 'process', 'commit', 'finish'}
+    for stage in ('scan', 'crawl', 'summary', 'download', 'process', 'commit', 'finish'):
+        assert normal['stages_ms'][stage] > 0
+    assert normal['stages_ms']['translate'] >= 0
     assert len(normal['artifacts']['fields']) == 24
     sample = normal['artifacts']['fields']['ABC-101']
     assert sample['title'] == 'Bench Title ABC-101'
