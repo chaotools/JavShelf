@@ -71,6 +71,9 @@ class MainWindow(QMainWindow):
         self.proc = None
         self.server_proc = None
         self.server_log_file = None
+        self.cfg_path = None
+        self.stderr_path = None
+        self.stderr_file = None
         self.service_started = False
         self.state = 'idle'  # idle / starting_service / running
         self.log_offset = 0
@@ -300,6 +303,7 @@ class MainWindow(QMainWindow):
             'mode': mode,
             'folder': folder,
             'input_dir': str(input_dir),
+            'retry_ids': [str(i) for i in only_ids] if only_ids else None,
         }
         self.summary = ''
         self.total = 0
@@ -340,6 +344,7 @@ class MainWindow(QMainWindow):
                         self, '翻译服务',
                         '未找到本地翻译模型/程序（local_ai 目录），请关闭“启用中文翻译”后再试。')
                     self._reset_idle()
+                    self._cleanup_temp_files()
                     return
                 self.state = 'starting_service'
                 self.service_wait_start = time.time()
@@ -378,7 +383,9 @@ class MainWindow(QMainWindow):
             cfg['translator']['fields'] = {'title': True, 'plot': True, 'actress': True}
         else:
             cfg['translator']['engine'] = None
-        out = Path(tempfile.gettempdir()) / 'javsp_gui_config.yml'
+        fd, tmp_name = tempfile.mkstemp(prefix='javsp_gui_config_', suffix='.yml')
+        os.close(fd)
+        out = Path(tmp_name)
         out.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding='utf-8')
         return out
 
@@ -393,9 +400,13 @@ class MainWindow(QMainWindow):
     def _launch_job(self):
         try:
             cmd = self._javsp_command() + ['-c', str(self.cfg_path)]
+            fd, stderr_name = tempfile.mkstemp(prefix='javsp_gui_stderr_', suffix='.log')
+            os.close(fd)
+            self.stderr_path = stderr_name
+            self.stderr_file = open(stderr_name, 'ab')
             self.proc = subprocess.Popen(
                 cmd, cwd=str(self.app_dir),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=self.stderr_file, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
         except Exception as e:
             QMessageBox.critical(self, '错误', f'启动 JavSP 失败：{e}')
@@ -458,6 +469,7 @@ class MainWindow(QMainWindow):
             self.timer.stop()
             self._stop_translation_server()
             self._reset_idle()
+            self._cleanup_temp_files()
             self.status_label.setText('已取消')
             return
         if self.state == 'running' and self.proc is not None and self.proc.poll() is None:
@@ -567,43 +579,104 @@ class MainWindow(QMainWindow):
         else:
             self.status_label.setText(f'正在整理…已完成 {self.done} 部（失败 {len(self.failed)}）')
 
-    def _load_saved_failures(self):
+    def _record_key(self, record):
+        mode = record.get('mode') or 'normal'
+        folder = record.get('folder') or record.get('input_dir') or ''
+        norm_folder = os.path.normcase(os.path.abspath(folder)) if folder else ''
+        return f'{mode}|{norm_folder}'
+
+    def _load_failure_records(self):
         try:
             data = json.loads(self.failure_file.read_text(encoding='utf-8'))
-            return data if isinstance(data, dict) else None
         except Exception:
-            return None
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        if isinstance(data.get('records'), dict):
+            return {k: v for k, v in data['records'].items() if isinstance(v, dict)}
+        # 兼容旧版单条记录格式
+        if 'items' in data:
+            record = dict(data)
+            return {self._record_key(record): record}
+        return {}
 
-    def _save_failures(self):
+    def _write_failure_records(self, records):
+        try:
+            self.failure_file.write_text(
+                json.dumps({'version': 2, 'records': records}, ensure_ascii=False, indent=2),
+                encoding='utf-8')
+        except OSError as e:
+            self._append_log(f'保存失败列表失败：{e}')
+
+    def _load_saved_failures(self):
+        records = self._load_failure_records()
+        if not records:
+            return None
+        if self.last_run is not None:
+            key = self._record_key(self.last_run)
+            if key in records:
+                return records[key]
+        return max(records.values(), key=lambda r: str(r.get('time') or ''))
+
+    def _latest_retry_record(self):
+        records = self._load_failure_records()
+        candidates = [r for r in records.values() if r.get('items')]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda r: str(r.get('time') or ''))
+
+    def _summary_success_count(self):
+        m = re.search(r'成功 (\d+) 部', self.summary or '')
+        return int(m.group(1)) if m else None
+
+    def _save_failures(self, job_finished=False, stopped=False, exit_code=None):
         if self.last_run is None:
             return
-        mode = self.last_run.get('mode')
-        if not self.failed_items and mode in ('fill_fanarts', 'update_thumbs'):
-            # 维护工具本轮没有失败时不覆盖之前的重刮失败列表
-            self._update_retry_button()
-            return
-        data = {
+        key = self._record_key(self.last_run)
+        records = self._load_failure_records()
+        old_record = records.get(key) or {}
+        old_items = [dict(i) for i in (old_record.get('items') or []) if isinstance(i, dict)]
+        new_failed = [dict(i) for i in self.failed_items if isinstance(i, dict)]
+        if not job_finished:
+            items = new_failed
+        elif stopped:
+            # 取消/启动失败：未确认成功的旧失败项全部保留，并合并本次新增失败
+            merged = list(new_failed)
+            new_ids = {str(i.get('id')) for i in new_failed if i.get('id') is not None}
+            for item in old_items:
+                if str(item.get('id')) not in new_ids:
+                    merged.append(item)
+            items = merged
+        elif self.last_run.get('retry_ids'):
+            # 重试完成：仅移除已确认成功的旧项，保留旧项中未成功/未处理的部分
+            new_ids = {str(i.get('id')) for i in new_failed if i.get('id') is not None}
+            candidates = [item for item in old_items if str(item.get('id')) not in new_ids]
+            succeeded = self._summary_success_count()
+            if succeeded is None:
+                succeeded = max(0, self.done - len(new_failed)) if exit_code == 0 else 0
+            remaining = candidates[succeeded:] if succeeded < len(candidates) else []
+            items = new_failed + remaining
+        else:
+            items = new_failed
+        records[key] = {
             'time': time.strftime('%Y-%m-%d %H:%M:%S'),
             'mode': self.last_run.get('mode'),
             'folder': self.last_run.get('folder'),
             'input_dir': self.last_run.get('input_dir'),
-            'items': list(self.failed_items),
+            'items': items,
         }
-        try:
-            self.failure_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        except OSError as e:
-            self._append_log(f'保存失败列表失败：{e}')
+        self._write_failure_records(records)
         self._update_retry_button()
 
     def _update_retry_button(self):
-        data = self._load_saved_failures()
+        data = self._latest_retry_record()
         enabled = self.state == 'idle' and bool(data and data.get('items'))
         self.retry_btn.setEnabled(enabled)
 
     def _on_retry_failed(self):
         if self.state != 'idle':
             return
-        data = self._load_saved_failures()
+        data = self._latest_retry_record()
         items = (data or {}).get('items') or []
         ids = []
         for item in items:
@@ -632,6 +705,53 @@ class MainWindow(QMainWindow):
         self.mode_combo.setCurrentIndex(1 if rescan else 0)
         self._start_run(folder, rescan, ids, fill_only, update_thumbs)
 
+    @staticmethod
+    def _redact(text: str) -> str:
+        """隐藏错误输出中可能出现的密钥/凭证"""
+        return re.sub(
+            r'(?i)(api[_-]?key|token|cookie|password|authorization)(\s*[=:]\s*)[^\s,;]+',
+            r'\1\2***', text)
+
+    def _report_job_stderr(self, code):
+        """子进程异常退出时，把捕获到的错误输出脱敏后展示出来"""
+        path = self.stderr_path
+        if not path or code == 0:
+            return
+        f = self.stderr_file
+        self.stderr_file = None
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+        try:
+            text = Path(path).read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            return
+        if not text:
+            return
+        tail = '\n'.join(text.splitlines()[-20:])
+        self._append_log('JavSP 退出码 %s，错误输出：\n%s' % (code, self._redact(tail)))
+        if not self.summary and not self.failed:
+            self.status_label.setText(f'运行结束（退出码 {code}），请查看日志')
+
+    def _cleanup_temp_files(self):
+        f = self.stderr_file
+        self.stderr_file = None
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+        for attr in ('cfg_path', 'stderr_path'):
+            path = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
     def _on_job_finished(self, code):
         self.timer.stop()
         self.proc = None
@@ -639,7 +759,9 @@ class MainWindow(QMainWindow):
         self.stop_requested = False
         self._stop_translation_server()
         self._reset_idle()
-        self._save_failures()
+        self._report_job_stderr(code)
+        self._save_failures(job_finished=True, stopped=stopped, exit_code=code)
+        self._cleanup_temp_files()
         if self.total > 0:
             self.progress.setValue(min(self.done, self.total))
         if self.summary:
@@ -653,11 +775,13 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         self._stop_translation_server()
         self._reset_idle()
+        self._cleanup_temp_files()
         self.status_label.setText(msg)
         QMessageBox.warning(self, '提示', msg)
 
     def _cleanup_after_job(self):
         self._stop_translation_server()
+        self._cleanup_temp_files()
 
     def _reset_idle(self):
         self.state = 'idle'
@@ -668,7 +792,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
-        if self.proc is not None and self.proc.poll() is None:
+        was_running = self.proc is not None and self.proc.poll() is None
+        if was_running:
             try:
                 self.proc.terminate()
                 self.proc.wait(timeout=3)
@@ -678,7 +803,9 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
         self._stop_translation_server()
-        self._save_failures()
+        if was_running:
+            self._save_failures(job_finished=True, stopped=True)
+        self._cleanup_temp_files()
         event.accept()
 
 

@@ -4,6 +4,7 @@ import sys
 import json
 import time
 import logging
+import tempfile
 from PIL import Image
 from lxml import etree
 from pydantic import ValidationError
@@ -34,6 +35,8 @@ _CRAWLER_STATS_LOCK = threading.Lock()
 _CRAWLER_STATS = {}
 _CRAWLER_CONSECUTIVE_FAILURES = {}
 _CRAWLER_DISABLED = {}
+_TARGET_CLAIMS = set()
+_TARGET_CLAIMS_LOCK = threading.Lock()
 _CRAWLER_FAILURE_THRESHOLD = 3
 _CRAWLER_COOLDOWN_SECONDS = 120
 _CRAWLER_OUTCOME_LABELS = {
@@ -240,22 +243,31 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         # 将all_info中的info实例传递给parser，parser抓取完成后，info实例的值已经完成更新
         # TODO: 抓取器如果带有parse_data_raw，说明它已经自行进行了重试处理，此时将重试次数设置为1
         if hasattr(mod_obj, 'parse_data_raw'):
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, 1, mod_partial))
+            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, 1, mod_partial), daemon=True)
         else:
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, Cfg().network.retry, mod_partial))
+            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, Cfg().network.retry, mod_partial), daemon=True)
         th.start()
-        thread_pool.append(th)
-    # 等待所有线程结束
+        thread_pool.append((th, mod_partial))
+    # 等待所有线程结束：整部影片共用一个截止时间，超时线程的结果不进入本轮汇总
     timeout = Cfg().network.retry * Cfg().network.timeout.total_seconds()
-    for th in thread_pool:
-        th: threading.Thread
-        th.join(timeout=timeout)
-    # 根据抓取结果更新影片类型判定
+    deadline = time.monotonic() + timeout
+    for th, _ in thread_pool:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            th.join(timeout=remaining)
+    for th, name in thread_pool:
+        if th.is_alive():
+            all_info.pop(name, None)
+            logger.debug(f'{name}: 抓取超时，忽略其未完成的结果')
+    # 根据抓取结果更新影片类型判定（只统计已成功完成的抓取器）
     if movie.data_src == 'cid' and movie.dvdid:
         cid_names = [i.value for i in Cfg().crawler.selection[movie.data_src]]
         normal_names = [i.value for i in Cfg().crawler.selection.normal]
-        titles = [all_info[name].title for name in cid_names if name in all_info]
-        if any(titles):
+        cid_success = any(
+            name in all_info and hasattr(all_info[name], 'success')
+            for name in cid_names
+        )
+        if cid_success:
             movie.dvdid = None
             all_info = {k: v for k, v in all_info.items() if k in cid_names}
         else:
@@ -715,6 +727,7 @@ def update_actor_thumbs(root: str):
             failed += 1
             logger.error(f'整理失败 [{movie_id}]: {e}')
     logger.info(f'整理结束: 成功 {success} 部, 失败 {failed} 部')
+    return success, failed
 
 
 def fill_missing_fanarts(root: str):
@@ -725,6 +738,20 @@ def fill_missing_fanarts(root: str):
     skipped_no_urls = 0
     for dirpath, dirnames, filenames in os.walk(root):
         if 'movie.json' not in filenames:
+            continue
+        try:
+            with open(os.path.join(dirpath, 'movie.json'), encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning(f'读取 movie.json 失败: {dirpath}: {e}')
+            continue
+        # 先按 only_ids 过滤，未选中的影片目录不做任何删除/下载操作
+        matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
+        folder_id = matched.group(1) if matched else None
+        id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
+        if folder_id:
+            id_candidates.add(folder_id.upper())
+        if only_ids and not (id_candidates & only_ids):
             continue
         fanart_dir = os.path.join(dirpath, 'extrafanart')
         if os.path.isdir(fanart_dir):
@@ -742,22 +769,9 @@ def fill_missing_fanarts(root: str):
                     pass
             if has_valid:
                 continue
-        try:
-            with open(os.path.join(dirpath, 'movie.json'), encoding='utf-8') as f:
-                data = json.load(f)
-        except Exception as e:
-            logger.warning(f'读取 movie.json 失败: {dirpath}: {e}')
-            continue
         pics = data.get('preview_pics') or []
         if not pics:
             skipped_no_urls += 1
-            continue
-        matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
-        folder_id = matched.group(1) if matched else None
-        id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
-        if folder_id:
-            id_candidates.add(folder_id.upper())
-        if only_ids and not (id_candidates & only_ids):
             continue
         movie_id = data.get('dvdid') or data.get('cid') or folder_id or os.path.basename(dirpath)
         tasks.append((movie_id, dirpath, pics))
@@ -766,7 +780,7 @@ def fill_missing_fanarts(root: str):
     logger.info(f'补缺失剧照：共 {len(tasks)} 部缺少剧照的影片')
     if not tasks:
         logger.info('整理结束: 成功 0 部, 失败 0 部')
-        return
+        return 0, 0
 
     def fill_one(task):
         movie_id, folder, pics = task
@@ -819,6 +833,83 @@ def fill_missing_fanarts(root: str):
                 failed += 1
                 logger.error(f'整理失败 [{movie_id}]: {e}')
     logger.info(f'整理结束: 成功 {success} 部, 失败 {failed} 部')
+    return success, failed
+
+
+def _claim_target_dirs(*paths):
+    """为本次任务占用目标目录，避免并发任务同时通过冲突检查并写入同一目录"""
+    keys = []
+    try:
+        for path in paths:
+            if not path:
+                continue
+            key = os.path.normcase(os.path.abspath(path))
+            if key in keys:
+                continue
+            with _TARGET_CLAIMS_LOCK:
+                if key in _TARGET_CLAIMS:
+                    raise FileExistsError(f'目标文件夹已被本次其他任务占用: {path}')
+                _TARGET_CLAIMS.add(key)
+            keys.append(key)
+    except Exception:
+        with _TARGET_CLAIMS_LOCK:
+            for key in keys:
+                _TARGET_CLAIMS.discard(key)
+        raise
+    return keys
+
+
+def _release_target_dirs(keys):
+    with _TARGET_CLAIMS_LOCK:
+        for key in keys:
+            _TARGET_CLAIMS.discard(key)
+
+
+def _in_place_folder_conflict(movie: Movie):
+    """原地重刮时检查影片所在目录能否整体迁移：混放多部影片、含子目录视频或位于扫描根目录时返回冲突原因"""
+    if not movie.files:
+        return '影片没有关联文件'
+    src_dir = os.path.abspath(os.path.dirname(movie.files[0]))
+    root = os.path.abspath(os.getcwd())
+    if os.path.normcase(src_dir) == os.path.normcase(root):
+        return '影片直接位于扫描根目录，禁止整目录迁移'
+    my_files = {os.path.normcase(os.path.abspath(f)) for f in movie.files}
+    video_exts = {e.lower() for e in Cfg().scanner.filename_extensions}
+    try:
+        entries = os.listdir(src_dir)
+    except OSError as e:
+        return f'无法读取影片目录: {e}'
+    for name in entries:
+        full = os.path.join(src_dir, name)
+        if os.path.isfile(full):
+            if os.path.splitext(name)[1].lower() in video_exts and os.path.normcase(os.path.abspath(full)) not in my_files:
+                return f'目录内存在其他影片文件: {name}'
+        elif os.path.isdir(full):
+            for _, _, filenames in os.walk(full):
+                if any(os.path.splitext(f)[1].lower() in video_exts for f in filenames):
+                    return f'目录内子文件夹包含影片文件: {name}'
+    return None
+
+
+def _download_pic_safely(url, dest_path):
+    """下载图片到临时文件，确认有效后再替换目标，失败时保留原图片"""
+    directory = os.path.dirname(os.path.abspath(dest_path)) or '.'
+    os.makedirs(directory, exist_ok=True)
+    ext = os.path.splitext(dest_path)[1] or '.jpg'
+    fd, tmp_path = tempfile.mkstemp(prefix='.javsp_pic_', suffix=ext, dir=directory)
+    os.close(fd)
+    try:
+        info = download(url, tmp_path)
+        if not valid_pic(tmp_path):
+            return None
+        os.replace(tmp_path, dest_path)
+        return info
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def RunNormalMode(all_movies):
@@ -827,6 +918,10 @@ def RunNormalMode(all_movies):
         """整理单部影片的完整流程，失败时抛出异常由调用方捕获"""
         filenames = [os.path.split(i)[1] for i in movie.files]
         logger.info('正在整理: ' + ', '.join(filenames))
+        if not Cfg().summarizer.move_files:
+            conflict = _in_place_folder_conflict(movie)
+            if conflict:
+                raise Exception(f'原地重刮目录存在冲突，已跳过: {conflict}')
         all_info = parallel_crawler(movie)
         if not all_info:
             raise Exception(f'为其配置的{len(Cfg().crawler.selection[movie.data_src])}个抓取器均未获取到影片信息\n')
@@ -837,63 +932,79 @@ def RunNormalMode(all_movies):
         generate_names(movie)
         if not movie.save_dir:
             raise Exception('无法按命名规则生成目标文件夹\n')
-        os.makedirs(movie.save_dir, exist_ok=True)
+        target_dir = getattr(movie, 'target_dir', None)
+        claimed = _claim_target_dirs(movie.save_dir, target_dir)
+        try:
+            if Cfg().summarizer.move_files:
+                # 写入任何元数据前先一次性检查全部视频/分片目标以及已有元数据
+                movie.check_rename_targets()
+                if os.path.isdir(movie.save_dir):
+                    for name in os.listdir(movie.save_dir):
+                        if name.lower().endswith(('.nfo', '.json')):
+                            raise FileExistsError(f'目标位置已存在元数据文件: {os.path.join(movie.save_dir, name)}')
+            elif target_dir and os.path.normcase(os.path.abspath(target_dir)) != os.path.normcase(os.path.abspath(movie.save_dir)) and os.path.exists(target_dir):
+                raise FileExistsError(f'目标文件夹已存在: {target_dir}')
+            os.makedirs(movie.save_dir, exist_ok=True)
 
-        if Cfg().summarizer.cover.highres:
-            cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
-        else:
-            cover_dl = download_cover(movie.info.covers, movie.fanart_file)
-        if not cover_dl:
-            raise Exception('下载封面图片失败\n')
-        cover, pic_path = cover_dl
-        # 确保实际下载的封面的url与即将写入到movie.info中的一致
-        if cover != movie.info.cover:
-            movie.info.cover = cover
-        # 根据实际下载的封面的格式更新fanart/poster等图片的文件名
-        if pic_path != movie.fanart_file:
-            movie.fanart_file = pic_path
-            actual_ext = os.path.splitext(pic_path)[1]
-            movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
+            if Cfg().summarizer.cover.highres:
+                cover_dl = download_cover(movie.info.covers, movie.fanart_file, movie.info.big_covers)
+            else:
+                cover_dl = download_cover(movie.info.covers, movie.fanart_file)
+            if not cover_dl:
+                raise Exception('下载封面图片失败\n')
+            cover, pic_path = cover_dl
+            # 确保实际下载的封面的url与即将写入到movie.info中的一致
+            if cover != movie.info.cover:
+                movie.info.cover = cover
+            # 根据实际下载的封面的格式更新fanart/poster等图片的文件名
+            if pic_path != movie.fanart_file:
+                movie.fanart_file = pic_path
+                actual_ext = os.path.splitext(pic_path)[1]
+                movie.poster_file = os.path.splitext(movie.poster_file)[0] + actual_ext
 
-        process_poster(movie)
+            process_poster(movie)
 
-        if Cfg().summarizer.extra_fanarts.enabled:
-            scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
-            if movie.info.preview_pics:
-                extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
-                os.makedirs(extrafanartdir, exist_ok=True)
-                for (i, pic_url) in enumerate(movie.info.preview_pics):
-                    ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
-                    fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
-                    try:
-                        info = download(pic_url, fanart_destination)
-                        if valid_pic(fanart_destination):
-                            filesize = get_fmt_size(fanart_destination)
-                            width, height = get_pic_size(fanart_destination)
-                            elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
-                            speed = get_fmt_size(info['rate'] or 0) + '/s'
-                            logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
-                        else:
-                            logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效）")
-                    except Exception as e:
-                        logger.warning(f"下载剧照{i}: {pic_url}失败: {e}")
-                    if scrape_interval > 0:
-                        time.sleep(scrape_interval)
+            if Cfg().summarizer.extra_fanarts.enabled:
+                scrape_interval = Cfg().summarizer.extra_fanarts.scrap_interval.total_seconds()
+                if movie.info.preview_pics:
+                    extrafanartdir = os.path.join(movie.save_dir, 'extrafanart')
+                    os.makedirs(extrafanartdir, exist_ok=True)
+                    for (i, pic_url) in enumerate(movie.info.preview_pics):
+                        ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
+                        fanart_destination = os.path.join(extrafanartdir, f"{i}{ext}")
+                        try:
+                            info = download(pic_url, fanart_destination)
+                            if valid_pic(fanart_destination):
+                                filesize = get_fmt_size(fanart_destination)
+                                width, height = get_pic_size(fanart_destination)
+                                elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
+                                speed = get_fmt_size(info['rate'] or 0) + '/s'
+                                logger.info(f"已下载剧照{pic_url} {i}{ext}: {width}x{height}, {filesize} [{elapsed}, {speed}]")
+                            else:
+                                logger.warning(f"下载剧照{i}: {pic_url}失败（图片无效）")
+                        except Exception as e:
+                            logger.warning(f"下载剧照{i}: {pic_url}失败: {e}")
+                        if scrape_interval > 0:
+                            time.sleep(scrape_interval)
 
-        write_nfo(movie.info, movie.nfo_file)
-        write_movie_json(movie, os.path.splitext(movie.nfo_file)[0] + '.json')
-        if Cfg().summarizer.move_files:
-            movie.rename_files(Cfg().summarizer.path.hard_link)
-            logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
-        else:
-            normalize_in_place_folder(movie)
-            logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
+            write_nfo(movie.info, movie.nfo_file)
+            write_movie_json(movie, os.path.splitext(movie.nfo_file)[0] + '.json')
+            if Cfg().summarizer.move_files:
+                movie.rename_files(Cfg().summarizer.path.hard_link)
+                logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
+            else:
+                normalize_in_place_folder(movie)
+                logger.info(f'整理完成，相关文件已保存到: {movie.save_dir}\n')
 
-        if Cfg().crawler.sleep_after_scraping > Duration(0):
-            time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
-        return movie
+            if Cfg().crawler.sleep_after_scraping > Duration(0):
+                time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
+            return movie
+        finally:
+            _release_target_dirs(claimed)
 
     reset_crawler_stats()
+    with _TARGET_CLAIMS_LOCK:
+        _TARGET_CLAIMS.clear()
     total = len(all_movies)
     if total == 0:
         logger.info('整理结束: 成功 0 部, 失败 0 部')
@@ -979,37 +1090,43 @@ def cleanup_empty_dirs(root):
 
 
 def download_cover(covers, fanart_path, big_covers=[]):
-    """下载封面图片"""
+    """下载封面图片（下载到临时文件并校验通过后才替换原图片）"""
+    retry = max(1, int(Cfg().network.retry))
     # 优先下载高清封面
     for url in big_covers:
         pic_path = get_pic_path(fanart_path, url)
-        for _ in range(Cfg().network.retry):
+        for _ in range(retry):
             try:
-                info = download(url, pic_path)
-                if valid_pic(pic_path):
-                    filesize = get_fmt_size(pic_path)
-                    width, height = get_pic_size(pic_path)
-                    elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
-                    speed = get_fmt_size(info['rate'] or 0) + '/s'
-                    logger.info(f"已下载高清封面: {width}x{height}, {filesize} [{elapsed}, {speed}]")
-                    return (url, pic_path)
+                info = _download_pic_safely(url, pic_path)
             except requests.exceptions.HTTPError:
                 # HTTPError通常说明猜测的高清封面地址实际不可用，因此不再重试
                 break
+            except Exception as e:
+                logger.debug(e, exc_info=True)
+                continue
+            if info is not None:
+                filesize = get_fmt_size(pic_path)
+                width, height = get_pic_size(pic_path)
+                elapsed = time.strftime("%M:%S", time.gmtime(info['elapsed']))
+                speed = get_fmt_size(info['rate'] or 0) + '/s'
+                logger.info(f"已下载高清封面: {width}x{height}, {filesize} [{elapsed}, {speed}]")
+                return (url, pic_path)
+            logger.debug(f"图片无效或已损坏: '{url}'，尝试更换下载地址")
+            break
     # 如果没有高清封面或高清封面下载失败
     for url in covers:
         pic_path = get_pic_path(fanart_path, url)
-        for _ in range(Cfg().network.retry):
+        for _ in range(retry):
             try:
-                download(url, pic_path)
-                if valid_pic(pic_path):
-                    logger.debug(f"已下载封面: '{url}'")
-                    return (url, pic_path)
-                else:
-                    logger.debug(f"图片无效或已损坏: '{url}'，尝试更换下载地址")
-                    break
+                info = _download_pic_safely(url, pic_path)
             except Exception as e:
                 logger.debug(e, exc_info=True)
+                continue
+            if info is not None:
+                logger.debug(f"已下载封面: '{url}'")
+                return (url, pic_path)
+            logger.debug(f"图片无效或已损坏: '{url}'，尝试更换下载地址")
+            break
     logger.error(f"下载封面图片失败")
     logger.debug('big_covers:'+str(big_covers) + ', covers'+str(covers))
     return None
@@ -1053,12 +1170,12 @@ def entry():
     error_exit(root, '未选择要扫描的文件夹')
     if Cfg().other.update_actor_thumbs:
         os.chdir(root)
-        update_actor_thumbs(root)
-        sys.exit(0)
+        _, failed = update_actor_thumbs(root)
+        sys.exit(0 if failed == 0 else 1)
     if Cfg().summarizer.extra_fanarts.only_missing:
         os.chdir(root)
-        fill_missing_fanarts(root)
-        sys.exit(0)
+        _, failed = fill_missing_fanarts(root)
+        sys.exit(0 if failed == 0 else 1)
     # 导入抓取器，必须在chdir之前
     import_crawlers()
     os.chdir(root)
@@ -1074,7 +1191,8 @@ def entry():
     if Cfg().scanner.manual:
         reviewMovieID(movies, root)
     processed = RunNormalMode(movies)
-    if not Cfg().summarizer.move_files:
+    if not Cfg().summarizer.move_files and not Cfg().scanner.only_ids:
+        # 全量重刮收尾：仅完整重刮时做全库清理/女优目录中文化；只重试部分影片时不动其他目录
         if (Cfg().translator.engine and getattr(Cfg().translator.fields, 'actress', False)):
             rename_actress_dirs(os.getcwd())
         cleanup_empty_dirs(os.getcwd())

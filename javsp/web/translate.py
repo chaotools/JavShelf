@@ -191,6 +191,7 @@ def translate_actress_names(names, engine) -> dict:
         return mapping
     with _ACTRESS_CACHE_LOCK:
         cache = _load_actress_cache()
+    curated = _load_curated_zh()
     pending = []
     seen = set()
     for name in names:
@@ -200,7 +201,10 @@ def translate_actress_names(names, engine) -> dict:
         if not key or key in seen:
             continue
         seen.add(key)
-        if cache.get(key):
+        # 人工校对表优先于自动翻译缓存
+        if curated.get(key):
+            mapping[name] = curated[key]
+        elif cache.get(key):
             mapping[name] = cache[key]
         else:
             pending.append(name)
@@ -281,37 +285,45 @@ def translate(texts, engine: Union[
     """
     rtn = {}
     err_msg = ''
+    if engine is None:
+        return {'trans': texts}
     if engine.name == 'baidu':
-        result = baidu_translate(texts, engine.app_id, engine.api_key)
-        if 'error_code' not in result:
-            # 百度翻译的结果中的组表示的是按换行符分隔的不同段落，而不是句子
-            paragraphs = [i['dst'] for i in result['trans_result']]
-            rtn = {'trans': '\n'.join(paragraphs)}
-        else:
-            err_msg = "{}: {}: {}".format(_describe_engine(engine), result['error_code'], result['error_msg'])
+        try:
+            result = baidu_translate(texts, engine.app_id, engine.api_key)
+            if 'error_code' not in result:
+                # 百度翻译的结果中的组表示的是按换行符分隔的不同段落，而不是句子
+                paragraphs = [i['dst'] for i in result['trans_result']]
+                rtn = {'trans': '\n'.join(paragraphs)}
+            else:
+                err_msg = "{}: {}: {}".format(_describe_engine(engine), result['error_code'], result['error_msg'])
+        except Exception as e:
+            err_msg = "{}: {}: Exception: {}".format(_describe_engine(engine), -2, repr(e))
     elif engine.name == 'bing':
-        # 使用动态词典保护原文中的女优名，防止翻译后认不出来
-        for i in actress:
-            texts = texts.replace(i, f'<mstrans:dictionary translation="{i}">{i}</mstrans:dictionary>')
-        result = bing_translate(texts, api_key=engine.api_key)
-        if 'error' not in result:
-            sentLen = result[0]['translations'][0]['sentLen']
-            orig_break, trans_break = [], []
-            # 对原文进行断句
-            remaining = texts
-            for i in sentLen['srcSentLen']:
-                orig_break.append(remaining[:i])
-                remaining = remaining[i:]
-            # 对译文进行断句
-            remaining = result[0]['translations'][0]['text']
-            for i in sentLen['transSentLen']:
-                # Bing会在译文的每个句尾添加一个空格，这并不符合中文的标点习惯，所以去掉这个空格
-                trans_break.append(remaining[:i].rstrip(' '))
-                remaining = remaining[i:]
-            trans = ''.join(trans_break)
-            rtn = {'trans': trans, 'orig_break': orig_break, 'trans_break': trans_break}
-        else:
-            err_msg = "{}: {}: {}".format(_describe_engine(engine), result['error']['code'], result['error']['message'])
+        try:
+            # 使用动态词典保护原文中的女优名，防止翻译后认不出来
+            for i in actress:
+                texts = texts.replace(i, f'<mstrans:dictionary translation="{i}">{i}</mstrans:dictionary>')
+            result = bing_translate(texts, api_key=engine.api_key)
+            if 'error' not in result:
+                sentLen = result[0]['translations'][0]['sentLen']
+                orig_break, trans_break = [], []
+                # 对原文进行断句
+                remaining = texts
+                for i in sentLen['srcSentLen']:
+                    orig_break.append(remaining[:i])
+                    remaining = remaining[i:]
+                # 对译文进行断句
+                remaining = result[0]['translations'][0]['text']
+                for i in sentLen['transSentLen']:
+                    # Bing会在译文的每个句尾添加一个空格，这并不符合中文的标点习惯，所以去掉这个空格
+                    trans_break.append(remaining[:i].rstrip(' '))
+                    remaining = remaining[i:]
+                trans = ''.join(trans_break)
+                rtn = {'trans': trans, 'orig_break': orig_break, 'trans_break': trans_break}
+            else:
+                err_msg = "{}: {}: {}".format(_describe_engine(engine), result['error']['code'], result['error']['message'])
+        except Exception as e:
+            err_msg = "{}: {}: Exception: {}".format(_describe_engine(engine), -2, repr(e))
     elif engine.name == 'claude':
         try:
             result = claude_translate(texts, engine.api_key)

@@ -172,6 +172,26 @@ class Movie:
             expression = f"('{self.dvdid}')"
         return __class__.__name__ + expression
 
+    def planned_file_moves(self):
+        """按命名规则计算所有分片的（源路径，目标路径）"""
+        moves = []
+        if len(self.files) == 1:
+            fullpath = self.files[0]
+            ext = os.path.splitext(fullpath)[1]
+            moves.append((fullpath, os.path.join(self.save_dir, self.basename + ext)))
+        else:
+            for i, fullpath in enumerate(self.files, start=1):
+                ext = os.path.splitext(fullpath)[1]
+                moves.append((fullpath, os.path.join(self.save_dir, self.basename + f'-CD{i}' + ext)))
+        return moves
+
+    def check_rename_targets(self):
+        """移动前检查所有目标路径，任何分片冲突都在移动前报错"""
+        for _, dst in self.planned_file_moves():
+            abs_dst = os.path.abspath(dst)
+            if os.path.exists(abs_dst):
+                raise FileExistsError(f'File exists: {abs_dst}')
+
     def rename_files(self, use_hardlink: bool = False) -> None:
         """根据命名规则移动（重命名）影片文件"""
         def move_file(src:str, dst:str):
@@ -190,21 +210,36 @@ class Movie:
             # 目前StreamHandler并未设置filter，为了避免显示中出现重复的日志，这里暂时只能用debug级别
             filemove_logger.debug(f'移动（重命名）文件: \n  原路径: "{src}"\n  新路径: "{abs_dst}"')
 
+        moves = self.planned_file_moves()
+        # 先一次性检查全部目标，避免 CD1 已移动后才发现 CD2 冲突
+        for _, dst in moves:
+            abs_dst = os.path.abspath(dst)
+            if os.path.exists(abs_dst):
+                raise FileExistsError(f'File exists: {abs_dst}')
         new_paths = []
-        dir = os.path.dirname(self.files[0])
-        if len(self.files) == 1:
-            fullpath = self.files[0]
-            ext = os.path.splitext(fullpath)[1]
-            newpath = os.path.join(self.save_dir, self.basename + ext)
-            move_file(fullpath, newpath)
-            new_paths.append(newpath)
-        else:
-            for i, fullpath in enumerate(self.files, start=1):
-                ext = os.path.splitext(fullpath)[1]
-                newpath = os.path.join(self.save_dir, self.basename + f'-CD{i}' + ext)
-                move_file(fullpath, newpath)
-                new_paths.append(newpath)
+        moved = []
+        try:
+            for src, dst in moves:
+                move_file(src, dst)
+                moved.append((src, os.path.abspath(dst)))
+                new_paths.append(dst)
+        except Exception:
+            # 中途失败时回滚已移动的分片
+            failed_rollback = []
+            for src, abs_dst in reversed(moved):
+                try:
+                    if use_hardlink:
+                        os.remove(abs_dst)
+                    else:
+                        shutil.move(abs_dst, src)
+                except Exception as e:
+                    failed_rollback.append((src, abs_dst, e))
+            if failed_rollback:
+                detail = '; '.join(f'"{s}" <- "{d}" 失败: {e}' for s, d, e in failed_rollback)
+                logger.error(f'移动失败后回滚不完整，请手动核对以下文件: {detail}')
+            raise
         self.new_paths = new_paths
+        dir = os.path.dirname(self.files[0])
         # 如果移动文件后目录为空则删除该目录（但不能删除扫描根目录/当前工作目录）
         if os.path.abspath(dir) == os.path.abspath(os.getcwd()):
             return

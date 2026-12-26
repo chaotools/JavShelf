@@ -4,6 +4,7 @@ import sys
 import time
 import shutil
 import logging
+import tempfile
 import threading
 import requests
 import contextlib
@@ -210,31 +211,46 @@ def is_connectable(url, timeout=3):
 
 
 def urlretrieve(url, filename=None, reporthook=None, headers=None):
-    """使用requests实现urlretrieve"""
+    """使用requests实现urlretrieve（先写同目录临时文件，完成后再替换，避免中断破坏已有文件）"""
+    if not filename:
+        raise ValueError('filename is required')
     headers = headers or {}
     if "arzon" in url:
         headers["Referer"] = "https://www.arzon.jp/"
     # https://blog.csdn.net/qq_38282706/article/details/80253447
     timeout = Cfg().network.timeout.total_seconds()
-    with contextlib.closing(requests.get(url, headers=headers, proxies=read_proxy(),
-                                         timeout=timeout, stream=True)) as r:
-        r.raise_for_status()
-        header = r.headers
-        with open(filename, 'wb+') as fp:
-            bs = 1024
-            size = -1
-            blocknum = 0
-            if "content-length" in header:
-                size = int(header["Content-Length"])    # 文件总大小（理论值）
-            if reporthook:                              # 写入前运行一次回调函数
-                reporthook(blocknum, bs, size)
-            for chunk in r.iter_content(chunk_size=1024):
-                if chunk:
-                    fp.write(chunk)
-                    fp.flush()
-                    blocknum += 1
-                    if reporthook:
-                        reporthook(blocknum, bs, size)  # 每写入一次运行一次回调函数
+    target_dir = os.path.dirname(os.path.abspath(filename)) or '.'
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.javsp_part_', dir=target_dir)
+    os.close(fd)
+    try:
+        with contextlib.closing(requests.get(url, headers=headers, proxies=read_proxy(),
+                                             timeout=timeout, stream=True)) as r:
+            r.raise_for_status()
+            header = r.headers
+            with open(tmp_path, 'wb') as fp:
+                bs = 1024
+                size = -1
+                blocknum = 0
+                if "content-length" in header:
+                    size = int(header["Content-Length"])    # 文件总大小（理论值）
+                if reporthook:                              # 写入前运行一次回调函数
+                    reporthook(blocknum, bs, size)
+                for chunk in r.iter_content(chunk_size=1024):
+                    if chunk:
+                        fp.write(chunk)
+                        fp.flush()
+                        blocknum += 1
+                        if reporthook:
+                            reporthook(blocknum, bs, size)  # 每写入一次运行一次回调函数
+        os.replace(tmp_path, filename)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def download(url, output_path, desc=None):
@@ -242,8 +258,21 @@ def download(url, output_path, desc=None):
     # 支持“下载”本地资源，以供fc2fan的本地镜像所使用
     if not url.startswith('http'):
         start_time = time.time()
-        shutil.copyfile(url, output_path)
-        filesize = os.path.getsize(url)
+        target_dir = os.path.dirname(os.path.abspath(output_path)) or '.'
+        os.makedirs(target_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix='.javsp_part_', dir=target_dir)
+        os.close(fd)
+        try:
+            shutil.copyfile(url, tmp_path)
+            os.replace(tmp_path, output_path)
+        except BaseException:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        filesize = os.path.getsize(output_path)
         elapsed = time.time() - start_time
         info = {'total': filesize, 'elapsed': elapsed, 'rate': filesize / elapsed if elapsed > 0 else 0}
         return info

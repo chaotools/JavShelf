@@ -45,8 +45,9 @@ def get_scan_dir(cfg_scan_dir: Path | None) -> str | None:
     """综合命令参数、配置文件等信息，返回要扫描影片的文件夹"""
     # 目前config模块负责处理来自命令行和来自文件的配置，cfg_scan_dir已经是综合了这两处后得到的结果
     if cfg_scan_dir:
-        if cfg_scan_dir.exists():
-            return str(cfg_scan_dir)
+        resolved = Path(cfg_scan_dir).resolve()
+        if resolved.is_dir():
+            return str(resolved)
         else:
             logger.error(f"配置的待整理文件夹无效：'{cfg_scan_dir}'")
     else:

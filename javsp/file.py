@@ -27,7 +27,11 @@ def _filter_only_ids(movies: List[Movie]) -> List[Movie]:
     if not ids:
         return movies
     wanted = {i.strip().upper() for i in ids if isinstance(i, str) and i.strip()}
-    matched = [m for m in movies if (m.dvdid or m.cid or '').upper() in wanted]
+
+    def _matches(m: Movie) -> bool:
+        return any(str(v).strip().upper() in wanted for v in (m.dvdid, m.cid) if v)
+
+    matched = [m for m in movies if _matches(m)]
     logger.info(f'按失败列表重试：共筛选出 {len(matched)} 部影片')
     return matched
 
@@ -88,6 +92,7 @@ def scan_movies(root: str) -> List[Movie]:
         for name in dirnames.copy():
             if ignore_folder_name_pattern.match(name):
                 dirnames.remove(name)
+                continue
             # 移除有nfo的文件夹
             if Cfg().scanner.skip_nfo_dir:
                 try:

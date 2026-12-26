@@ -39,16 +39,10 @@ jobs:
       run: poetry self add poetry-dynamic-versioning
     - name: Install dependencies
       run: |
-        poetry install
-    - name: Test avid.py
+        poetry install --with dev,gui
+    - name: Test basic functions and regression
       run: |
-        poetry run pytest unittest/test_avid.py
-    - name: Test file.py
-      run: |
-        poetry run pytest unittest/test_file.py
-    - name: Test func.py
-      run: |
-        poetry run pytest unittest/test_func.py
+        poetry run pytest unittest/test_avid.py unittest/test_file.py unittest/test_func.py unittest/test_lib.py unittest/test_rescrape.py unittest/test_javsp_review.py
     - name: Upload log as artifact
       uses: actions/upload-artifact@v4
       if: ${{ always() }}

@@ -49,7 +49,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          poetry install
+          poetry install --with dev,gui
 
       - name: Build with Cx_Freeze
         run: poetry run python setup.py build_exe -b dist

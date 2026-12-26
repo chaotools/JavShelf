@@ -32,29 +32,36 @@ def sort_search_result(result: List[Dict]):
 
 def get_urls_of_cid(cid: str) -> Tuple[str, str]:
     """搜索cid可能的影片URL"""
+    requested_cid = cid
     r = request.get(f"https://www.dmm.co.jp/search/?redirect=1&enc=UTF-8&category=&searchstr={cid}&commit.x=0&commit.y=0")
     if r.status_code == 404:
-        raise MovieNotFoundError(__name__, cid)
+        raise MovieNotFoundError(__name__, requested_cid)
     r.raise_for_status()
     html = resp2html_wrapper(r)
     result = html.xpath("//ul[@id='list']/li/div/p/a/@href")
     parsed_result = {}
     for url in result:
         items = url.split('/')
-        type_, cid = None, None
+        type_, found_cid = None, None
+        product = None
         for i, part in enumerate(items):
             if part == '-':
                 product, type_ = items[i-2], items[i-1]
             elif part.startswith('cid='):
-                cid = part[4:]
-                new_url = '/'.join(i for i in items if not i.startswith('?')) + '/'
-                parsed_result.setdefault(cid, []).append({'product': product, 'type': type_, 'url': new_url})
+                found_cid = part[4:]
+                new_url = '/'.join(x for x in items if not x.startswith('?')) + '/'
+                parsed_result.setdefault(found_cid, []).append({'product': product, 'type': type_, 'url': new_url})
                 break
-    if cid not in parsed_result:
+    matched = None
+    for found_cid, items in parsed_result.items():
+        if found_cid.strip().lower() == requested_cid.strip().lower():
+            matched = items
+            break
+    if matched is None:
         if len(result) > 0:
             logger.debug(f"Unknown URL in search result: " + ', '.join(result))
-        raise MovieNotFoundError(__name__, cid)
-    sorted_result = sort_search_result(parsed_result[cid])
+        raise MovieNotFoundError(__name__, requested_cid)
+    sorted_result = sort_search_result(matched)
     return sorted_result
 
 
@@ -69,6 +76,7 @@ def resp2html_wrapper(resp):
 
 def parse_data(movie: MovieInfo):
     """解析指定番号的影片数据"""
+    requested_cid = movie.cid
     default_url = f'{base_url}/digital/videoa/-/detail/=/cid={movie.cid}/'
     r0 = request.get(default_url, delay_raise=True)
     if r0.status_code == 404:
@@ -84,6 +92,8 @@ def parse_data(movie: MovieInfo):
             html = resp2html_wrapper(r)
             try:
                 parse_func(movie, html)
+                if (movie.cid or '').strip().lower() != (requested_cid or '').strip().lower():
+                    raise ValueError(f'详情页cid与请求不一致: {movie.cid} != {requested_cid}')
                 movie.url = d['url']
                 break
             except:
@@ -95,6 +105,14 @@ def parse_data(movie: MovieInfo):
         html = resp2html_wrapper(r0)
         parse_videoa_page(movie, html)
         movie.url = default_url
+
+
+def _score_from_rating_img(score_img: str):
+    """从评分图片文件名解析十分制评分，例如 /ratings/45.gif -> 9.00"""
+    match = re.search(r'(\d+)', os.path.basename(score_img))
+    if not match:
+        return None
+    return f'{int(match.group(1)) / 5:.2f}'
 
 
 def parse_videoa_page(movie: MovieInfo, html):
@@ -137,13 +155,16 @@ def parse_videoa_page(movie: MovieInfo, html):
     preview_pics = container.xpath("//a[@name='sample-image']/img/@src")
     score_tag = container.xpath("//p[@class='d-review__average']/strong/text()")
     if score_tag:
-        match = re.search(r'\d+', score_tag[0].strip())
+        match = re.search(r'\d+(?:\.\d+)?', score_tag[0])
         if match:
             score = float(match.group()) * 2
             movie.score = f'{score:.2f}'
     else:
-        score_img = container.xpath("//td[text()='平均評価：']/following-sibling::td/img/@src")[0]
-        movie.score = int(score_img.split('/')[-1].split('.')[0]) # 00, 05 ... 50
+        score_img = container.xpath("//td[text()='平均評価：']/following-sibling::td/img/@src")
+        if score_img:
+            score = _score_from_rating_img(score_img[0])
+            if score is not None:
+                movie.score = score
     
     if Cfg().crawler.hardworking:
         # 预览视频是动态加载的，不在静态网页中
@@ -197,8 +218,7 @@ def parse_anime_page(movie: MovieInfo, html):
     cid = container.xpath("//td[text()='品番：']/following-sibling::td/text()")[0].strip()
     plot = container.xpath("//div[@class='mg-b20 lh4']/p")[0].text_content().strip()
     preview_pics = container.xpath("//a[@name='sample-image']/img/@data-lazy")
-    score_img = container.xpath("//td[text()='平均評価：']/following-sibling::td/img/@src")[0]
-    score = int(score_img.split('/')[-1].split('.')[0]) # 00, 05 ... 50
+    score_img = container.xpath("//td[text()='平均評価：']/following-sibling::td/img/@src")
 
     movie.cid = cid
     movie.title = title
@@ -207,7 +227,10 @@ def parse_anime_page(movie: MovieInfo, html):
     movie.genre = genre
     movie.genre_id = genre_id
     movie.plot = plot
-    movie.score = f'{score/5:.2f}'  # 转换为10分制
+    if score_img:
+        score = _score_from_rating_img(score_img[0])
+        if score is not None:
+            movie.score = score
     movie.preview_pics = preview_pics
     movie.uncensored = False    # 服务器在日本且面向日本国内公开发售，不会包含无码片
 
