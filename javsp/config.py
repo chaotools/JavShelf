@@ -149,6 +149,8 @@ class PathSummarize(BaseConfig):
     length_by_byte: bool
     max_actress_count: PositiveInt = 10
     hard_link: bool
+    # 命名模板：default 保持既有规则；jellyfin 可选按父目录名前缀构造视频名（C10）
+    naming_profile: Literal['default', 'jellyfin'] = 'default'
 
 class TitleSummarize(BaseConfig):
     remove_trailing_actor_name: bool
@@ -242,6 +244,8 @@ class Other(BaseConfig):
     auto_update: bool
     workers: PositiveInt = 3
     update_actor_thumbs: bool = False
+    # 每站点并发请求上限（0 表示沿用现有按影片并发，不额外限制）
+    max_site_concurrency: NonNegativeInt = 0
 
 def _build_cli_parser():
     parser = ArgumentParser(prog='JavSP', description='汇总多站点数据的AV元数据刮削器', formatter_class=RawTextHelpFormatter)
@@ -290,3 +294,42 @@ class Cfg(BaseConfig):
     translation_runtime: TranslationRuntime = Field(default_factory=TranslationRuntime)
     maintenance: Maintenance = Field(default_factory=Maintenance)
     CONFIG_SOURCES=get_config_source()
+
+
+# 任务级配置绑定：普通路径仍返回全局单例；显式任务上下文可绑定不可变配置，
+# 避免同一进程交替执行不同库根时互相读到对方的配置状态。
+import contextvars as _contextvars
+
+_CfgClass = Cfg
+_active_cfg_var = _contextvars.ContextVar('javsp_active_cfg', default=None)
+
+
+class _CfgProxy:
+    def __call__(self, *args, **kwargs):
+        if not args and not kwargs:
+            active = _active_cfg_var.get()
+            if active is not None:
+                return active
+        return _CfgClass(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(_CfgClass, name)
+
+    def __repr__(self):
+        return repr(_CfgClass)
+
+
+Cfg = _CfgProxy()
+
+
+def bind_config(cfg):
+    """在 contextvars 中设置当前配置覆盖，返回 token 供 reset。"""
+    return _active_cfg_var.set(cfg)
+
+
+def reset_config(token):
+    _active_cfg_var.reset(token)
+
+
+def active_config_override():
+    return _active_cfg_var.get()

@@ -47,7 +47,8 @@ if _REPO_ROOT not in sys.path:
 # 顶层导入会让本工具的 --help 被 JavSP 的参数解析器抢先处理。
 BENCH_VERSION = 1
 MOCK_SITE = 'javbus'
-SCENARIO_NAMES = ('small_batch', 'fault_injection', 'strategy_compare', 'cache_rounds', 'library_drill')
+SCENARIO_NAMES = ('small_batch', 'fault_injection', 'strategy_compare', 'cache_rounds',
+                  'library_drill', 'c_stage_quality')
 
 # 分段耗时由 A02 的结构化事件补齐，当前全部留空
 STAGES = ('scan', 'crawl', 'summary', 'translate', 'download', 'process', 'commit', 'finish')
@@ -1013,6 +1014,96 @@ def _sha_media_tree(root):
     return result
 
 
+def run_c_stage_quality(out_dir=None):
+    """C 阶段质量与并发样本：重复检测/硬链接、Jellyfin 命名、缺 FFprobe 降级、演员与流水线。"""
+    started = time.perf_counter()
+    checks = {}
+    details = {}
+    tmp = Path(tempfile.mkdtemp(prefix='javsp_c_quality_'))
+    try:
+        from javsp.library import actors as actors_mod
+        from javsp.library import duplicates as dup_mod
+        from javsp.library import naming as naming_mod
+        from javsp.core.pipeline import Pipeline, Stage
+        from javsp.services import probe as probe_mod
+        from javsp.storage import db as storage_db
+
+        media = tmp / 'media'
+        media.mkdir()
+        a = media / 'ABC-101.mp4'
+        b = media / 'ABC-101-copy.mp4'
+        a.write_bytes(b'bench-video-content' * 64)
+        b.write_bytes(a.read_bytes())
+        link = media / 'ABC-101-link.mp4'
+        os.link(a, link)
+        other = media / 'ABC-102.mp4'
+        other.write_bytes(b'X' * a.stat().st_size)
+        report = dup_mod.find_duplicates(paths=[a, b, link, other])
+        checks['duplicate_hardlink'] = (
+            report['read_only'] and len(report['hardlink_groups']) == 1 and
+            report['reclaimable_bytes'] == a.stat().st_size and
+            all(str(other) not in g['paths'] for g in report['duplicates']))
+        details['duplicate_reclaimable_bytes'] = report['reclaimable_bytes']
+
+        name = naming_mod.jellyfin_media_filename(
+            '[ABC-123] 示例标题', ext='.mkv', version='1080p', part_total=2, part_index=1)
+        checks['naming_jellyfin'] = name == '[ABC-123] 示例标题 - 1080p - CD1.mkv'
+        details['naming_sample'] = name
+
+        probe_result = probe_mod.probe_media(
+            str(a), ffprobe='__missing_ffprobe__')
+        checks['probe_degrade'] = (
+            probe_result['available'] is False and probe_result['error'] == 'ffprobe_missing')
+        details['probe_error'] = probe_result['error']
+
+        db = storage_db.prepare_library_database(state_dir=tmp / 'state')
+        try:
+            ids = actors_mod.import_actor_records(db, [
+                {'item_id': 'i-1', 'name': 'Person A', 'display_name': '同名'},
+                {'item_id': 'i-2', 'name': 'Person B', 'display_name': '同名'},
+            ])
+            checks['actors_no_auto_merge'] = len(set(ids)) == 2
+            details['actor_count'] = len(set(ids))
+        finally:
+            db.close()
+
+        def stage_fn(task, ctx):
+            ctx.check_cancelled()
+            return {'value': task.payload['value'] + 1}
+
+        pipeline = Pipeline([Stage('c-stage', stage_fn, workers=3, queue_size=2)], max_queue=2)
+        tasks = pipeline.run([{'value': i} for i in range(12)])
+        checks['pipeline_terminal_once'] = (
+            all(t.terminal_status == 'succeeded' for t in tasks) and
+            [t.result['value'] for t in tasks] == [i + 1 for i in range(12)])
+        details['pipeline_tasks'] = len(tasks)
+    except Exception as e:
+        checks['error'] = False
+        details['error'] = f'{type(e).__name__}: {e}'
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    ok = bool(checks) and all(bool(v) for v in checks.values())
+    record = {
+        'v': 1,
+        'kind': 'bench_record',
+        'bench_version': BENCH_VERSION,
+        'run_id': 'c_stage_quality_r1',
+        'scenario': 'c_stage_quality',
+        'repeat': 1,
+        'duration_ms': round((time.perf_counter() - started) * 1000.0, 3),
+        'config': {'workers': 3},
+        'requests': {'total': 0, 'crawler': {}, 'download': 0, 'translation': 0},
+        'failures': [] if ok else [{'type': 'c_stage_quality', 'name': k} for k, v in checks.items() if not v],
+        'artifacts': {'checks': checks, 'details': details},
+        'ok': ok,
+    }
+    out_path = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix='javsp_c_quality_out_'))
+    out_path.mkdir(parents=True, exist_ok=True)
+    (out_path / 'c_stage_quality_report.json').write_text(
+        json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    return record
+
+
 def _drill_downloader(calls=None):
     def download_fn(url, dest):
         if calls is not None:
@@ -1023,8 +1114,10 @@ def _drill_downloader(calls=None):
     return download_fn
 
 def render_summary(records):
-    normal_records = [r for r in records if r.get('scenario') != 'library_drill']
+    normal_records = [r for r in records if r.get('scenario') not in (
+        'library_drill', 'c_stage_quality')]
     drill_records = [r for r in records if r.get('scenario') == 'library_drill']
+    c_quality_records = [r for r in records if r.get('scenario') == 'c_stage_quality']
     lines = [
         '# JavSP 离线基准汇总',
         '',
@@ -1094,15 +1187,32 @@ def render_summary(records):
             lines.append(
                 f"| 总体 | {'通过' if record.get('ok') else '失败'} "
                 f"| 耗时 {record.get('duration_ms', 0):.1f} ms |")
+    if c_quality_records:
+        lines += [
+            '',
+            '## C 阶段质量样本（c_stage_quality）',
+            '',
+            '| 检查项 | 结果 | 详情 |',
+            '| --- | --- | --- |',
+        ]
+        for record in c_quality_records:
+            for name, passed in sorted((record.get('artifacts', {}).get('checks') or {}).items()):
+                lines.append(f"| {name} | {'通过' if passed else '失败'} | `{name}` |")
+            lines.append(
+                f"| 总体 | {'通过' if record.get('ok') else '失败'} "
+                f"| `{json.dumps(record.get('artifacts', {}).get('details') or {}, ensure_ascii=False)}` |")
+    if any(r.get('scenario') == 'cache_rounds' and r.get('cache_mode') == 'hot'
+           for r in normal_records):
+        lines += ['', '说明：hot 为热缓存无网络样本（站点/下载请求为 0）；网络失败样本见 fault_injection。']
     return '\n'.join(lines)
 
 
 def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None, include_hardlink=True):
     drill_requested = bool(scenarios and 'library_drill' in scenarios)
-    if drill_requested:
-        scenarios = [s for s in scenarios if s != 'library_drill'] or None
-        if scenarios is None and not drill_requested:
-            pass
+    c_quality_requested = bool(scenarios and 'c_stage_quality' in scenarios)
+    if drill_requested or c_quality_requested:
+        scenarios = [s for s in scenarios
+                     if s not in ('library_drill', 'c_stage_quality')] or None
     if scenarios and 'all' in scenarios:
         scenarios = None
     unknown = sorted(set(scenarios or ()) - set(SCENARIO_NAMES))
@@ -1110,7 +1220,7 @@ def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None
         raise ValueError(f'未知场景: {", ".join(unknown)}')
     repeat = max(1, int(repeat))
     warmup = max(0, int(warmup))
-    if drill_requested and scenarios is None:
+    if (drill_requested or c_quality_requested) and scenarios is None:
         variants = []
     else:
         variants = build_variants(scenarios, workers=workers, include_hardlink=include_hardlink)
@@ -1149,6 +1259,8 @@ def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None
             shutil.rmtree(path, ignore_errors=True)
     if drill_requested:
         records.append(run_library_drill(out_path))
+    if c_quality_requested:
+        records.append(run_c_stage_quality(out_path))
 
     record_file = out_path / 'records.jsonl'
     with open(record_file, 'w', encoding='utf-8') as f:

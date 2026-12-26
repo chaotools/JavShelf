@@ -232,6 +232,33 @@ def translate_actress_names(names, engine) -> dict:
     return mapping
 
 
+def _record_translation_review(info, field, result):
+    """把译文复核原因写入条目（随 movie.json 持久化）并写入结构化事件。"""
+    if not isinstance(result, dict):
+        return
+    flag = result.get('quality_flag')
+    if not flag:
+        return
+    issues = list(result.get('quality_issues') or [])
+    reviews = dict(getattr(info, 'translation_review', None) or {})
+    reviews[str(field)] = {
+        'quality_flag': flag,
+        'issues': issues,
+        'source': result.get('orig'),
+        'value': result.get('trans'),
+    }
+    setattr(info, 'translation_review', reviews)
+    try:
+        from javsp.core import events as event_mod
+        event_log = event_mod.current_log()
+        if event_log is not None:
+            event_log.emit(stage='translate', event='translation_quality_review',
+                           status=flag, field=str(field),
+                           quality_flag=flag, issues=','.join(issues))
+    except Exception:
+        pass
+
+
 def translate_movie_info(info: MovieInfo):
     """根据配置翻译影片信息（翻译失败时保留原文，不阻断整理流程）"""
     # 翻译标题（javdb 等站点也可能预先给出原始标题 ori_title，不能据此判断已翻译）
@@ -249,6 +276,7 @@ def translate_movie_info(info: MovieInfo):
             info.title = result['trans']
             if 'trans_break' in result:
                 setattr(info, 'title_break', result['trans_break'])
+            _record_translation_review(info, 'title', result)
         else:
             logger.warning('翻译标题时出错，保留原文: ' + result.get('error', '翻译结果为空'))
     # 翻译简介
@@ -261,6 +289,7 @@ def translate_movie_info(info: MovieInfo):
             # 只有翻译过plot的影片才可能需要ori_plot属性，因此在运行时动态添加，而不添加到类型定义里
             setattr(info, 'ori_plot', info.plot)
             info.plot = result['trans']
+            _record_translation_review(info, 'plot', result)
         else:
             logger.warning('翻译简介时出错，保留原文: ' + result.get('error', '翻译结果为空'))
     # 翻译女优名（用于生成的中文目录名和NFO演员名）

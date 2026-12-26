@@ -210,7 +210,7 @@ def _has_abnormal_repetition(translated) -> bool:
     return False
 
 
-def evaluate_translation_quality(source_text, result):
+def evaluate_translation_quality(source_text, result, glossary_tokens=None):
     """检查译文质量，返回 (quality_flag, issues)。问题译文标记为 needs_review。"""
     translated = result.get('trans') if isinstance(result, dict) else None
     if not isinstance(translated, str) or not translated.strip():
@@ -220,9 +220,83 @@ def evaluate_translation_quality(source_text, result):
         issues.append('missing_segments')
     if _has_abnormal_repetition(translated):
         issues.append('abnormal_repetition')
+    if glossary_tokens:
+        # 锁定术语被模型改写或占位符丢失时标记复核，不静默替换人工值
+        translated_values = []
+        if isinstance(result, dict):
+            translated_values.append(str(result.get('trans') or ''))
+            for key, value in result.items():
+                if key != 'trans' and isinstance(value, str) and key.startswith('trans'):
+                    translated_values.append(value)
+        combined = '\n'.join(translated_values) if translated_values else str(translated)
+        missing_terms = []
+        for token, (source, target) in glossary_tokens.items():
+            if target and target not in combined and token not in combined:
+                missing_terms.append(source)
+        if missing_terms:
+            issues.append('glossary_term_missing')
+        for token in glossary_tokens:
+            if token in combined:
+                issues.append('glossary_placeholder_unresolved')
+                break
     if issues:
         return 'needs_review', issues
     return None, []
+
+
+_dispatch_gate_lock = threading.Lock()
+_dispatch_gates = {}
+
+
+def _max_inflight():
+    try:
+        from javsp.config import Cfg
+        limit = getattr(Cfg().translation_runtime, 'max_inflight', DEFAULT_MAX_INFLIGHT)
+        return max(1, int(limit or 1))
+    except Exception:
+        return DEFAULT_MAX_INFLIGHT
+
+
+class _DispatchGate:
+    def __init__(self, limit):
+        self.limit = max(1, int(limit or 1))
+        self._semaphore = threading.BoundedSemaphore(self.limit)
+        self._lock = threading.Lock()
+        self.active = 0
+        self.peak = 0
+
+    @contextlib.contextmanager
+    def slot(self):
+        self._semaphore.acquire()
+        with self._lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self.active = max(0, self.active - 1)
+            self._semaphore.release()
+
+
+def dispatch_gate(limit=None):
+    """返回按并发阈值共享的请求闸门（本地模型请求实际发出前获取）。"""
+    limit = _max_inflight() if limit is None else max(1, int(limit or 1))
+    with _dispatch_gate_lock:
+        gate = _dispatch_gates.get(limit)
+        if gate is None:
+            gate = _DispatchGate(limit)
+            _dispatch_gates[limit] = gate
+        return gate
+
+
+def dispatch_stats():
+    """返回各并发阈值闸门的当前/峰值观测值。"""
+    with _dispatch_gate_lock:
+        return {
+            str(limit): {'active': gate.active, 'peak': gate.peak, 'limit': gate.limit}
+            for limit, gate in _dispatch_gates.items()
+        }
 
 
 def get_glossary_revision() -> str:
@@ -404,7 +478,9 @@ def translate_cached(texts, engine, actress=None, prompt=None, *, field=None, co
                 cached.setdefault('orig', texts)
                 return cached
         protected_text, tokens = protect_glossary(texts)
-        result = dispatch(protected_text)
+        # 并发上限放在实际发出请求的位置：执行引擎调用的线程才占用名额
+        with dispatch_gate().slot():
+            result = dispatch(protected_text)
         if not isinstance(result, dict):
             if isinstance(result, str) and result.strip():
                 result = {'trans': result}
@@ -414,7 +490,8 @@ def translate_cached(texts, engine, actress=None, prompt=None, *, field=None, co
         if 'error' not in result_copy:
             _restore_glossary_in_result(result_copy, tokens)
             result_copy['orig'] = texts
-            quality_flag, issues = evaluate_translation_quality(texts, result_copy)
+            quality_flag, issues = evaluate_translation_quality(
+                texts, result_copy, glossary_tokens=tokens)
             if quality_flag:
                 result_copy['quality_flag'] = quality_flag
                 result_copy['quality_issues'] = issues

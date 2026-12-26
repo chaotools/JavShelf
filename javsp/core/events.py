@@ -23,7 +23,8 @@ from pathlib import Path
 
 EVENT_VERSION = 1
 EVENT_FILENAME = 'JavSP.events.jsonl'
-EVENT_STAGES = ('run', 'scan', 'job', 'crawl', 'summary', 'translate', 'download', 'process', 'commit')
+EVENT_STAGES = ('run', 'scan', 'job', 'crawl', 'summary', 'translate', 'download', 'process',
+                'commit', 'pipeline')
 TERMINAL_STATUSES = ('succeeded', 'partial', 'failed', 'cancelled')
 _UNKNOWN_IDS = {'', '无法识别番号'}
 
@@ -271,6 +272,8 @@ def new_event_log(run_id: str | None = None) -> EventLog:
 
 
 _active_log = None
+import contextvars as _contextvars
+_log_context_var = _contextvars.ContextVar('javsp_event_log', default=None)
 
 
 def activate_log(log):
@@ -287,7 +290,18 @@ def deactivate_log(previous):
 
 
 def current_log():
+    override = _log_context_var.get()
+    if override is not None:
+        return override
     return _active_log
+
+
+def bind_log(log):
+    return _log_context_var.set(log)
+
+
+def reset_log(token):
+    _log_context_var.reset(token)
 
 
 def emit_job(log, movie, event, status=None, **fields):

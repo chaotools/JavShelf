@@ -336,6 +336,25 @@ def _execute_action(action, plan, db, cfg, journal, root, job_id, run_id, runtim
                 _persist_translation_checkpoint(
                     db, action, job_id, run_id, field, source, translated,
                     quality_flag, quality_issues, existing_action)
+            if quality_flag == 'needs_review':
+                # 异常译文不静默替换现有/人工值：保留原文件，记录复核原因供后续处理
+                action_extra_result = {
+                    'field': field, 'translated': translated, 'preserved_existing': True,
+                    'quality_flag': quality_flag, 'quality_issues': quality_issues,
+                }
+                op_results.append({
+                    'op': 'retranslate', 'field': field, 'status': 'needs_review',
+                    'quality_flag': quality_flag, 'quality_issues': quality_issues,
+                })
+                try:
+                    jobs_mod.append_event(
+                        db.connection(), run_id, 'translate', 'translation_quality_review',
+                        quality_flag, job_id=job_id, item_id=action.get('item_id'),
+                        payload={'action_id': action_id, 'field': field,
+                                 'quality_issues': quality_issues})
+                except Exception:
+                    pass
+                continue
             current_json_text = _read_text_file(json_path)
             disk_metadata, _ = _read_json_sidecar(json_path)
             current_metadata = disk_metadata if isinstance(disk_metadata, dict) else {}

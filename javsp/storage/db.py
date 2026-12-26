@@ -20,6 +20,76 @@ import threading
 import time
 from pathlib import Path
 
+
+@contextlib.contextmanager
+def _exclusive_prepare_lock(path: Path):
+    """跨线程/进程串行化首次初始化与迁移，避免并发建库/切 WAL 竞态。"""
+    lock_path = Path(str(path) + '.lock')
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # Windows 字节锁要求文件至少 1 字节；在无锁状态下先创建/补字节
+        if os.name == 'nt':
+            deadline_init = time.monotonic() + 2.0
+            while True:
+                try:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+                    try:
+                        if os.fstat(fd).st_size == 0:
+                            os.write(fd, b'0')
+                    finally:
+                        os.close(fd)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline_init:
+                        raise
+                    time.sleep(0.005)
+        handle = open(lock_path, 'r+b' if os.name == 'nt' else 'a+b')
+    except OSError as e:
+        raise DatabaseUnavailableError(f'无法创建数据库锁文件: {lock_path}') from e
+    locked = False
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            try:
+                deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1000.0
+                delay = 0.01
+                while True:
+                    handle.seek(0)
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise DatabaseUnavailableError(f'等待数据库初始化锁超时: {lock_path}')
+                        time.sleep(delay)
+                        delay = min(delay * 2, 0.1)
+            except DatabaseUnavailableError:
+                raise
+            except OSError as e:
+                raise DatabaseUnavailableError(f'数据库初始化加锁失败: {lock_path}') from e
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+
 from javsp.storage.migrations import migrations_for
 
 logger = logging.getLogger('javsp.storage.db')
@@ -32,6 +102,18 @@ DATABASE_FILES = {
 }
 BACKUP_DIR_NAME = 'backups'
 _BUSY_TIMEOUT_MS = 30000
+_thread_prepare_locks = {}
+_thread_prepare_locks_guard = threading.Lock()
+
+
+def _thread_prepare_lock(path):
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _thread_prepare_locks_guard:
+        lock = _thread_prepare_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _thread_prepare_locks[key] = lock
+        return lock
 
 
 class DatabaseError(RuntimeError):
@@ -180,29 +262,30 @@ class Database:
             except OSError:
                 pass
             raise DatabaseUnavailableError(f'状态目录不可写: {parent}') from e
-        existed_before = self.path.exists()
-        deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1000.0
-        delay = 0.01
-        while True:
-            conn = None
-            try:
-                conn = self._open_connection()
-                self._configure_and_migrate(conn, existed_before)
-                return
-            except DatabaseError as e:
-                if not (self._is_busy_error(e.__cause__) and time.monotonic() < deadline):
-                    raise
-            except sqlite3.Error as e:
-                if not (self._is_busy_error(e) and time.monotonic() < deadline):
-                    raise self._translate_error(e) from e
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
-            time.sleep(delay)
-            delay = min(delay * 2, 0.2)
+        with _thread_prepare_lock(self.path), _exclusive_prepare_lock(self.path):
+            existed_before = self.path.exists()
+            deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1000.0
+            delay = 0.01
+            while True:
+                conn = None
+                try:
+                    conn = self._open_connection()
+                    self._configure_and_migrate(conn, existed_before)
+                    return
+                except DatabaseError as e:
+                    if not (self._is_busy_error(e.__cause__) and time.monotonic() < deadline):
+                        raise
+                except sqlite3.Error as e:
+                    if not (self._is_busy_error(e) and time.monotonic() < deadline):
+                        raise self._translate_error(e) from e
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+                time.sleep(delay)
+                delay = min(delay * 2, 0.2)
 
     def _configure_and_migrate(self, conn, existed_before: bool):
         try:
@@ -378,6 +461,29 @@ class Database:
                         except sqlite3.Error:
                             pass
                         raise self._translate_error(e) from e
+
+    def release_thread_connection(self) -> bool:
+        """释放当前线程持有的连接（线程池工作线程结束时调用，防止连接随任务累积）。"""
+        conn = getattr(self._local, 'connection', None)
+        if conn is None:
+            return False
+        self._local.connection = None
+        self._local.generation = None
+        with self._conn_lock:
+            try:
+                self._connections.remove(conn)
+            except ValueError:
+                pass
+        try:
+            conn.close()
+            return True
+        except sqlite3.Error:
+            return False
+
+    @property
+    def connection_count(self) -> int:
+        with self._conn_lock:
+            return len(self._connections)
 
     def close(self):
         """关闭本对象创建的全部连接；再次使用时会按需重新打开。"""

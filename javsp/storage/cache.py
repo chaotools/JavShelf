@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -37,7 +39,11 @@ _SCORE_FIELDS = {'score'}
 _PLOT_FIELDS = {'plot'}
 _NON_CACHED_FIELDS = {'success'}
 _SUPPORTED_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')
+_IMAGE_EXT_SET = frozenset(_SUPPORTED_IMAGE_EXTS)
 _IMAGES_DIR = 'images'
+_CACHE_OWNER_MARKER = '.javsp_cache_owner'
+_ERROR_KEY_PREFIX = 'error:'
+_SHARD_IMAGE_RE = re.compile(r'^[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]+$')
 
 _parser_hash_lock = threading.Lock()
 _parser_hashes = {}
@@ -99,7 +105,13 @@ def site_result_scope(site=None, cfg=None) -> str:
         cfg = Cfg()
     data = {'hardworking': bool(cfg.crawler.hardworking)}
     if site == 'fc2fan':
-        data['local_mirror'] = bool(cfg.crawler.fc2fan_local_path)
+        mirror = getattr(cfg.crawler, 'fc2fan_local_path', None)
+        if mirror:
+            mirror_text = os.path.normcase(os.path.abspath(os.path.expanduser(str(mirror))))
+            data['local_mirror'] = hashlib.sha256(
+                mirror_text.encode('utf-8')).hexdigest()[:16]
+        else:
+            data['local_mirror'] = ''
     raw = json.dumps(data, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]
 
@@ -154,6 +166,9 @@ class CacheStore:
         self._clock = clock or time.time
         self._lock = threading.RLock()
         self._available = True
+        self._site_attempt_counter = itertools.count(1)
+        self._site_attempts = {}
+        self._site_attempts_lock = threading.Lock()
         self._stats = {
             'site_hit': 0,
             'site_miss': 0,
@@ -197,7 +212,65 @@ class CacheStore:
     def _is_db_error(self, error) -> bool:
         return isinstance(error, (DatabaseError, sqlite3.Error))
 
+    def release_thread_connection(self) -> bool:
+        """释放当前线程的数据库连接，供线程池工作线程收尾调用。"""
+        release = getattr(self.db, 'release_thread_connection', None)
+        if callable(release):
+            try:
+                return bool(release())
+            except Exception:
+                return False
+        return False
+
     # ---------- 站点结果缓存 ----------
+
+    def begin_site_attempt(self, cache_key, token=None):
+        """为新一次抓取尝试分配/登记流水号，旧的超时线程回写会因流水号过期被拒绝。"""
+        if not cache_key:
+            return None
+        if token is None:
+            token = next(self._site_attempt_counter)
+        with self._site_attempts_lock:
+            self._site_attempts[str(cache_key)] = token
+            if len(self._site_attempts) > 4096:
+                # 仅保留当前登记，避免长期运行无限增长；极端旧线程回写将被拒绝
+                for key in list(self._site_attempts)[:1024]:
+                    self._site_attempts.pop(key, None)
+        return token
+
+    def is_current_site_attempt(self, cache_key, token) -> bool:
+        if token is None:
+            return True
+        with self._site_attempts_lock:
+            return self._site_attempts.get(str(cache_key)) == token
+
+    @staticmethod
+    def _parse_site_row(row):
+        try:
+            record = json.loads(row['value'])
+        except (TypeError, ValueError):
+            return None, 'corrupt'
+        if int(row['data_version'] or 0) != CACHE_DATA_VERSION or not isinstance(record, dict):
+            return None, 'corrupt'
+        return record, None
+
+    @staticmethod
+    def _site_record_expired(record, row, now) -> bool:
+        kind = record.get('kind')
+        if kind == 'ok':
+            expiries = record.get('expires') or {}
+            if not expiries:
+                return True
+            return any(float(ts) <= now for ts in expiries.values())
+        expiry = record.get('expires_at')
+        if expiry is None:
+            expiry = row['expires_at']
+        return float(expiry or 0) <= now
+
+    def _select_site_row(self, conn, key):
+        return conn.execute(
+            'SELECT data_version, value, expires_at FROM site_cache WHERE cache_key = ?',
+            (key,)).fetchone()
 
     def site_get(self, cache_key):
         if not cache_key:
@@ -207,60 +280,72 @@ class CacheStore:
             return None
         try:
             conn = self.db.connection()
-            row = conn.execute(
-                'SELECT data_version, value, expires_at FROM site_cache WHERE cache_key = ?',
-                (cache_key,)).fetchone()
+            row = self._select_site_row(conn, cache_key)
+            error_row = None
+            if row is None:
+                error_row = self._select_site_row(conn, _ERROR_KEY_PREFIX + cache_key)
         except Exception as e:
             if self._is_db_error(e):
                 self._handle_db_error('读取站点缓存', e)
                 return None
             raise
-        if row is None:
-            self._bump('site_miss')
-            return None
-        try:
-            record = json.loads(row['value'])
-        except (TypeError, ValueError):
-            self._delete_site_row(cache_key)
-            self._bump('site_miss')
-            return None
-        if int(row['data_version'] or 0) != CACHE_DATA_VERSION or not isinstance(record, dict):
-            self._delete_site_row(cache_key)
-            self._bump('site_miss')
-            return None
         now = self.now()
-        kind = record.get('kind')
-        if kind == 'ok':
-            expiries = record.get('expires') or {}
-            if not expiries or any(float(ts) <= now for ts in expiries.values()):
-                self._bump('site_miss')
-                return None
-        else:
-            expiry = record.get('expires_at')
-            if expiry is None:
-                expiry = row['expires_at']
-            if float(expiry or 0) <= now:
-                self._bump('site_miss')
-                return None
+        chosen_key = cache_key
+        chosen_row = row
+        record = None
+        if chosen_row is not None:
+            record, problem = self._parse_site_row(chosen_row)
+            if problem:
+                self._delete_site_row(cache_key)
+                chosen_row = None
+                record = None
+            elif self._site_record_expired(record, chosen_row, now):
+                chosen_row = None
+                record = None
+        # 最后成功结果无效/缺失时，才使用临时失败记录（失败刷新不会覆盖成功的有效结果）
+        if record is None and error_row is None and chosen_row is None:
+            try:
+                error_row = self._select_site_row(
+                    self.db.connection(), _ERROR_KEY_PREFIX + cache_key)
+            except Exception as e:
+                if self._is_db_error(e):
+                    self._handle_db_error('读取站点缓存失败记录', e)
+                else:
+                    raise
+        if record is None and error_row is not None:
+            err_record, problem = self._parse_site_row(error_row)
+            if problem:
+                self._delete_site_row(_ERROR_KEY_PREFIX + cache_key)
+            elif not self._site_record_expired(err_record, error_row, now):
+                record = err_record
+                chosen_key = _ERROR_KEY_PREFIX + cache_key
+                chosen_row = error_row
+        if record is None:
+            self._bump('site_miss')
+            return None
         try:
             with self.db.write() as writer:
                 writer.execute(
                     'UPDATE site_cache SET last_used_at = ? WHERE cache_key = ?',
-                    (int(now), cache_key))
+                    (int(now), chosen_key))
         except Exception as e:
             if self._is_db_error(e):
                 self._handle_db_error('更新站点缓存访问时间', e)
             else:
                 raise
         self._bump('site_hit')
+        kind = record.get('kind')
         if kind == 'not_found':
             self._bump('site_not_found_hit')
         elif kind == 'error':
             self._bump('site_error_hit')
         return copy.deepcopy(record)
 
-    def site_put(self, cache_key, kind, fields=None, *, status=None, error_type=None, now=None):
+    def site_put(self, cache_key, kind, fields=None, *, status=None, error_type=None, now=None,
+                 attempt=None):
         if not cache_key:
+            return False
+        if attempt is not None and not self.is_current_site_attempt(cache_key, attempt):
             return False
         now = self.now() if now is None else float(now)
         if kind == 'ok':
@@ -270,9 +355,11 @@ class CacheStore:
                 return False
             payload = {'kind': 'ok', 'fields': stored_fields, 'expires': expiries, 'stored_at': now}
             expires_at = max(expiries.values())
+            write_key = cache_key
         elif kind == 'not_found':
             expires_at = now + NOT_FOUND_TTL_SECONDS
             payload = {'kind': 'not_found', 'expires_at': expires_at, 'stored_at': now}
+            write_key = cache_key
         elif kind == 'error':
             expires_at = now + TRANSIENT_TTL_SECONDS
             payload = {
@@ -282,6 +369,8 @@ class CacheStore:
                 'expires_at': expires_at,
                 'stored_at': now,
             }
+            # 临时失败单独存放，失败刷新不覆盖最后成功结果
+            write_key = _ERROR_KEY_PREFIX + cache_key
         else:
             raise ValueError(f'未知缓存结果类型: {kind}')
         try:
@@ -291,7 +380,11 @@ class CacheStore:
                     'INSERT OR REPLACE INTO site_cache '
                     '(cache_key, data_version, value, created_at, expires_at, last_used_at) '
                     'VALUES (?, ?, ?, ?, ?, ?)',
-                    (cache_key, CACHE_DATA_VERSION, value, int(now), int(expires_at), int(now)))
+                    (write_key, CACHE_DATA_VERSION, value, int(now), int(expires_at), int(now)))
+                if kind != 'error':
+                    writer.execute(
+                        'DELETE FROM site_cache WHERE cache_key = ?',
+                        (_ERROR_KEY_PREFIX + cache_key,))
         except Exception as e:
             if self._is_db_error(e):
                 self._handle_db_error('写入站点缓存', e)
@@ -304,7 +397,9 @@ class CacheStore:
     def _delete_site_row(self, cache_key):
         try:
             with self.db.write() as writer:
-                writer.execute('DELETE FROM site_cache WHERE cache_key = ?', (cache_key,))
+                writer.execute(
+                    'DELETE FROM site_cache WHERE cache_key IN (?, ?)',
+                    (cache_key, _ERROR_KEY_PREFIX + cache_key))
         except Exception as e:
             if self._is_db_error(e):
                 self._handle_db_error('清理站点缓存', e)
@@ -312,12 +407,14 @@ class CacheStore:
                 raise
 
     def refresh_site(self, cache_key) -> bool:
-        """删除指定站点缓存项，下次请求重新抓取。"""
+        """删除指定站点缓存项（含临时失败记录），下次请求重新抓取。"""
         if not cache_key:
             return False
         try:
             with self.db.write() as writer:
-                cursor = writer.execute('DELETE FROM site_cache WHERE cache_key = ?', (cache_key,))
+                cursor = writer.execute(
+                    'DELETE FROM site_cache WHERE cache_key IN (?, ?)',
+                    (cache_key, _ERROR_KEY_PREFIX + cache_key))
                 return cursor.rowcount > 0
         except Exception as e:
             if self._is_db_error(e):
@@ -418,6 +515,7 @@ class CacheStore:
             ext = '.' + ext
         if ext not in _SUPPORTED_IMAGE_EXTS:
             ext = '.jpg'
+        self._ensure_owner_marker()
         digest = hashlib.sha256(raw).hexdigest()
         rel_path = f'{_IMAGES_DIR}/{digest[:2]}/{digest}{ext}'
         full = self._safe_image_path(rel_path)
@@ -652,8 +750,9 @@ class CacheStore:
             conn = self.db.connection()
             row = conn.execute(
                 'SELECT '
-                ' (SELECT COALESCE(SUM(LENGTH(value)), 0) FROM site_cache) + '
-                ' (SELECT COALESCE(SUM(LENGTH(source_text) + LENGTH(translated_text)), 0) FROM translations) + '
+                ' (SELECT COALESCE(SUM(LENGTH(CAST(value AS BLOB))), 0) FROM site_cache) + '
+                ' (SELECT COALESCE(SUM(LENGTH(CAST(source_text AS BLOB)) + '
+                ' LENGTH(CAST(translated_text AS BLOB))), 0) FROM translations) + '
                 ' (SELECT COALESCE(SUM(size_bytes), 0) FROM image_index) AS total'
             ).fetchone()
             return int(row['total'] or 0)
@@ -669,11 +768,13 @@ class CacheStore:
         try:
             with self.db.write() as writer:
                 rows = writer.execute(
-                    "SELECT 'site' AS kind, cache_key AS key, LENGTH(value) AS size, last_used_at AS used "
+                    "SELECT 'site' AS kind, cache_key AS key, "
+                    "LENGTH(CAST(value AS BLOB)) AS size, last_used_at AS used "
                     "FROM site_cache "
                     "UNION ALL "
-                    "SELECT 'translation', cache_key, LENGTH(source_text) + LENGTH(translated_text), last_used_at "
-                    "FROM translations "
+                    "SELECT 'translation', cache_key, "
+                    "LENGTH(CAST(source_text AS BLOB)) + LENGTH(CAST(translated_text AS BLOB)), "
+                    "last_used_at FROM translations "
                     "UNION ALL "
                     "SELECT 'image', cache_key, size_bytes, last_used_at FROM image_index "
                     "ORDER BY used ASC, key ASC"
@@ -705,6 +806,58 @@ class CacheStore:
         if evicted:
             self._bump('evictions', evicted)
 
+    def _ensure_owner_marker(self):
+        """在图片缓存根目录写入归属标记；只处理可证实属于本缓存的旧文件。"""
+        marker = self.state_dir / _IMAGES_DIR / _CACHE_OWNER_MARKER
+        try:
+            if marker.is_file():
+                return
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(
+                json.dumps({'owner': 'javsp-cache', 'version': CACHE_DATA_VERSION}),
+                encoding='utf-8')
+        except OSError:
+            pass
+
+    @staticmethod
+    def _is_owned_image_rel(rel_path: str) -> bool:
+        rel = str(rel_path or '').replace('\\', '/')
+        if not rel or rel.startswith('/') or '..' in rel.split('/'):
+            return False
+        if '/' not in rel:
+            # 兼容旧版直接放在 images 根目录的缓存图片；排除隐藏标记/非图片文件
+            if rel.startswith('.'):
+                return False
+            return os.path.splitext(rel)[1].lower() in _IMAGE_EXT_SET
+        return bool(_SHARD_IMAGE_RE.match(rel))
+
+    def _owned_image_files(self):
+        images_root = self.state_dir / _IMAGES_DIR
+        if not images_root.is_dir():
+            return []
+        owned = []
+        for dirpath, _, filenames in os.walk(images_root):
+            for name in filenames:
+                full = Path(dirpath) / name
+                try:
+                    rel = full.relative_to(images_root).as_posix()
+                except ValueError:
+                    continue
+                if self._is_owned_image_rel(rel):
+                    owned.append((full, f'{_IMAGES_DIR}/{rel}'))
+        return owned
+
+    @staticmethod
+    def _remove_empty_dirs_under(images_root: Path):
+        for dirpath, _, _ in os.walk(images_root, topdown=False):
+            if Path(dirpath) == images_root:
+                continue
+            try:
+                if not os.listdir(dirpath):
+                    os.rmdir(dirpath)
+            except OSError:
+                pass
+
     def cleanup(self, now=None) -> dict:
         """清理过期缓存项和未被索引引用的图片文件。"""
         now = self.now() if now is None else float(now)
@@ -729,21 +882,14 @@ class CacheStore:
                 }
             images_root = self.state_dir / _IMAGES_DIR
             if images_root.is_dir():
-                for dirpath, _, filenames in os.walk(images_root, topdown=False):
-                    for name in filenames:
-                        full = Path(dirpath) / name
-                        rel = full.relative_to(self.state_dir).as_posix()
-                        if rel not in referenced:
-                            try:
-                                full.unlink()
-                                counts['orphan_files'] += 1
-                            except OSError:
-                                pass
-                    try:
-                        if not os.listdir(dirpath):
-                            os.rmdir(dirpath)
-                    except OSError:
-                        pass
+                for full, rel in self._owned_image_files():
+                    if rel not in referenced:
+                        try:
+                            full.unlink()
+                            counts['orphan_files'] += 1
+                        except OSError:
+                            pass
+                self._remove_empty_dirs_under(images_root)
         except Exception as e:
             if self._is_db_error(e):
                 self._handle_db_error('清理缓存', e)
@@ -764,18 +910,13 @@ class CacheStore:
                 counts['images'] = writer.execute('DELETE FROM image_index').rowcount
             images_root = self.state_dir / _IMAGES_DIR
             if images_root.is_dir():
-                for dirpath, _, filenames in os.walk(images_root, topdown=False):
-                    for name in filenames:
-                        try:
-                            (Path(dirpath) / name).unlink()
-                            counts['files'] += 1
-                        except OSError:
-                            pass
+                for full, _rel in self._owned_image_files():
                     try:
-                        if not os.listdir(dirpath):
-                            os.rmdir(dirpath)
+                        full.unlink()
+                        counts['files'] += 1
                     except OSError:
                         pass
+                self._remove_empty_dirs_under(images_root)
         except Exception as e:
             if self._is_db_error(e):
                 self._handle_db_error('清空缓存', e)
@@ -810,6 +951,9 @@ def create_cache_store(database, storage_config=None, **kwargs) -> CacheStore:
 
 
 _active_cache = None
+import contextvars as _contextvars
+
+_cache_context_var = _contextvars.ContextVar('javsp_active_cache', default=None)
 
 
 def activate_cache(store):
@@ -826,4 +970,16 @@ def deactivate_cache(previous):
 
 
 def current_cache():
+    override = _cache_context_var.get()
+    if override is not None:
+        return override
     return _active_cache
+
+
+def bind_cache(store):
+    """任务上下文缓存绑定（优先于全局活动缓存）。"""
+    return _cache_context_var.set(store)
+
+
+def reset_cache(token):
+    _cache_context_var.reset(token)

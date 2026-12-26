@@ -7,13 +7,18 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Optional
 
 from javsp.library.fileid import (
     fingerprint_file,
@@ -49,6 +54,147 @@ class SimulatedInterruption(RuntimeError):
 
 def _now(now=None):
     return int(time.time() if now is None else now)
+
+
+class TaskCancelled(RuntimeError):
+    """任务被暂停/取消时由取消令牌抛出。"""
+
+    def __init__(self, message='任务已取消'):
+        super().__init__(message)
+
+
+class CancelToken:
+    """线程安全的取消令牌：传递到任务上下文，提交/抓取等边界主动检查。"""
+
+    def __init__(self, cancelled: bool = False):
+        self._event = threading.Event()
+        if cancelled:
+            self._event.set()
+
+    def cancel(self):
+        self._event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def reset(self):
+        self._event.clear()
+
+    def wait(self, timeout=None) -> bool:
+        return self._event.wait(timeout)
+
+    def raise_if_cancelled(self):
+        if self._event.is_set():
+            raise TaskCancelled()
+
+
+@dataclass(frozen=True)
+class TaskContext:
+    """不可变的单任务上下文：库根、配置、运行 ID、缓存、事件、取消令牌与状态库。
+
+    普通 CLI/GUI 旧入口仍可离线运行；显式任务使用同一上下文对象执行普通整理、
+    维护、撤销和恢复，避免依赖进程级工作目录与全局活动状态互相串扰。
+    """
+
+    root: str
+    config: Any
+    run_id: str
+    state_dir: Path
+    cache: Any = None
+    events: Any = None
+    cancel_token: CancelToken = field(default_factory=CancelToken)
+    db: Any = None
+    clock: Any = None
+    failpoint: Any = None
+    commit_hook: Any = None
+    owns_db: bool = False
+
+    def close(self):
+        if self.owns_db and self.db is not None:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+
+    def check_cancelled(self):
+        self.cancel_token.raise_if_cancelled()
+
+    def with_changes(self, **changes):
+        data = {f.name: getattr(self, f.name) for f in self.__dataclass_fields__.values()}
+        data.update(changes)
+        return TaskContext(**data)
+
+
+_CURRENT_TASK = contextvars.ContextVar('javsp_task_context', default=None)
+
+
+def current_task():
+    return _CURRENT_TASK.get()
+
+
+def current_task_root():
+    task = _CURRENT_TASK.get()
+    return task.root if task is not None else None
+
+
+def create_task_context(root=None, cfg=None, run_id=None, events=None, cache=None,
+                        cancel_token=None, state_dir=None, db=None, clock=None,
+                        failpoint=None, commit_hook=None, with_db=False):
+    """创建任务上下文；with_db=True 时打开/迁移指定状态目录的 library.db。"""
+    from javsp.config import Cfg
+    from javsp.storage import db as storage_db
+    cfg = cfg or Cfg()
+    configured_root = getattr(getattr(cfg, 'scanner', None), 'input_directory', None)
+    root_path = normalize_path(root or configured_root or os.getcwd())
+    if state_dir is None:
+        state_dir = storage_db.resolve_state_dir(getattr(cfg, 'storage', None))
+    state_path = Path(storage_db.resolve_state_dir(
+        type('StateCfg', (), {'state_dir': str(state_dir)})()))
+    owns_db = False
+    if db is None and with_db:
+        db = storage_db.prepare_library_database(
+            getattr(cfg, 'storage', None), state_dir=state_path)
+        owns_db = True
+    if run_id is None:
+        run_id = getattr(events, 'run_id', None) or 'r' + uuid.uuid4().hex[:16]
+    if cache is None:
+        try:
+            from javsp.storage import cache as cache_mod
+            cache = cache_mod.current_cache()
+        except Exception:
+            cache = None
+    return TaskContext(
+        root=root_path, config=cfg, run_id=str(run_id), state_dir=state_path,
+        cache=cache, events=events, cancel_token=cancel_token or CancelToken(),
+        db=db, clock=clock, failpoint=failpoint, commit_hook=commit_hook,
+        owns_db=owns_db)
+
+
+@contextlib.contextmanager
+def task_scope(task: TaskContext):
+    """在块内绑定任务上下文（配置、缓存、事件日志和任务根）。"""
+    from javsp.config import bind_config, reset_config
+    from javsp.storage import cache as cache_mod
+    from javsp.core import events as event_mod
+    tokens = []
+    tokens.append(('task', _CURRENT_TASK.set(task), None))
+    tokens.append(('cfg', bind_config(task.config), reset_config))
+    if task.cache is not None:
+        tokens.append(('cache', cache_mod.bind_cache(task.cache), cache_mod.reset_cache))
+    if task.events is not None:
+        tokens.append(('log', event_mod.bind_log(task.events), event_mod.reset_log))
+    try:
+        yield task
+    finally:
+        for _name, token, reset in reversed(tokens):
+            try:
+                (reset or _CURRENT_TASK.reset)(token)
+            except Exception:
+                pass
+
+
+def copy_context_snapshot():
+    return contextvars.copy_context()
 
 
 class CommitJournal:

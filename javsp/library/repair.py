@@ -677,6 +677,42 @@ def create_plan(db, root, cfg=None, *, selected=None, fields=None, item_filters=
     precondition_paths = set()
     guard_specs = []
 
+    # Jellyfin 命名模板：同一目录多个版本共用 movie.nfo 且元数据不一致时先反馈冲突
+    shared_nfo_conflicts = {}
+    try:
+        from javsp.library import naming as _naming_mod
+        if _naming_mod.naming_profile(cfg) == 'jellyfin' and 'rename' in selection:
+            _groups = {}
+            for _item in target_items:
+                _meta = _item.get('metadata') or {}
+                if not _meta and _item.get('metadata_json'):
+                    try:
+                        _meta = json.loads(_item['metadata_json'])
+                    except (TypeError, ValueError):
+                        _meta = {}
+                _layout = _naming_mod.expected_layout(_meta, cfg, root)
+                _dir = normalize_path(_layout['dir'])
+                _groups.setdefault(path_key(_dir), []).append({
+                    'item_id': _item.get('item_id'), 'dir': _dir,
+                    'label': _item.get('dvdid') or _item.get('cid') or _item.get('item_id'),
+                    'signature': _naming_mod.nfo_signature(_meta),
+                })
+            for _key, _entries in _groups.items():
+                if len(_entries) <= 1:
+                    continue
+                if len({e['signature'] for e in _entries}) > 1:
+                    _nfo = normalize_path(os.path.join(_entries[0]['dir'], 'movie.nfo'))
+                    _conflict = {
+                        'type': 'shared_nfo_conflict', 'path': _nfo,
+                        'versions': [e['label'] for e in _entries],
+                        'reason': '同一目录多个版本共用 movie.nfo 且元数据不一致，需人工确认或拆分目录',
+                    }
+                    for _entry in _entries:
+                        shared_nfo_conflicts[_entry['item_id']] = _conflict
+                    plan['conflicts'].append(_conflict)
+    except Exception:
+        shared_nfo_conflicts = {}
+
     def _add_global_conflict(conflict):
         plan['conflicts'].append(conflict)
 
@@ -1304,7 +1340,9 @@ def create_plan(db, root, cfg=None, *, selected=None, fields=None, item_filters=
                     })
 
         # 8. rename（仅使用已有元数据和模板，不调用模型）
-        if ACTION_RENAME in selection_for_item:
+        if item_id in shared_nfo_conflicts and ACTION_RENAME in selection_for_item:
+            plan['conflicts'].append({**shared_nfo_conflicts[item_id], 'item_id': item_id})
+        if ACTION_RENAME in selection_for_item and item_id not in shared_nfo_conflicts:
             item_for_layout = {
                 'dir_path': dir_path,
                 'metadata': v_json_data,

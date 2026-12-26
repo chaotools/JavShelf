@@ -236,8 +236,100 @@ def migrate_v3_jobs_events_watch(conn):
     """)
 
 
+def migrate_v4_c_metadata_registry(conn):
+    """C 阶段：字段决策证据、演员中心与媒体流探测缓存。"""
+    conn.execute("""
+        CREATE TABLE field_decisions (
+            decision_id TEXT PRIMARY KEY NOT NULL,
+            item_id TEXT,
+            field TEXT NOT NULL,
+            chosen_source TEXT,
+            value_json TEXT,
+            candidates_json TEXT,
+            reasons_json TEXT,
+            rule_version TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+    """)
+    conn.execute('CREATE INDEX idx_field_decisions_item ON field_decisions (item_id)')
+    conn.execute('CREATE INDEX idx_field_decisions_field ON field_decisions (field)')
+
+    conn.execute("""
+        CREATE TABLE actors (
+            actor_id TEXT PRIMARY KEY NOT NULL,
+            display_name TEXT NOT NULL,
+            original_name TEXT,
+            thumb_url TEXT,
+            locked INTEGER NOT NULL DEFAULT 0,
+            source TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+    """)
+    conn.execute('CREATE INDEX idx_actors_display_name ON actors (display_name)')
+    conn.execute('CREATE INDEX idx_actors_original_name ON actors (original_name)')
+
+    conn.execute("""
+        CREATE TABLE actor_aliases (
+            alias_id TEXT PRIMARY KEY NOT NULL,
+            actor_id TEXT NOT NULL REFERENCES actors (actor_id) ON DELETE CASCADE,
+            alias TEXT NOT NULL,
+            normalized_alias TEXT NOT NULL,
+            source TEXT,
+            created_at INTEGER NOT NULL,
+            UNIQUE (actor_id, normalized_alias, alias)
+        )
+    """)
+    conn.execute('CREATE INDEX idx_actor_aliases_lookup ON actor_aliases (normalized_alias)')
+    conn.execute('CREATE INDEX idx_actor_aliases_actor ON actor_aliases (actor_id)')
+
+    conn.execute("""
+        CREATE TABLE credits (
+            item_id TEXT NOT NULL,
+            actor_id TEXT NOT NULL REFERENCES actors (actor_id) ON DELETE CASCADE,
+            role TEXT NOT NULL DEFAULT 'actress',
+            position INTEGER NOT NULL DEFAULT 0,
+            display_name_snapshot TEXT,
+            locked INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (item_id, actor_id, role)
+        )
+    """)
+    conn.execute('CREATE INDEX idx_credits_actor ON credits (actor_id)')
+    conn.execute('CREATE INDEX idx_credits_item ON credits (item_id)')
+
+    conn.execute("""
+        CREATE TABLE media_streams (
+            stream_id TEXT PRIMARY KEY NOT NULL,
+            part_id TEXT,
+            file_key TEXT,
+            probe_version TEXT NOT NULL,
+            stream_index INTEGER NOT NULL,
+            codec_type TEXT,
+            codec_name TEXT,
+            width INTEGER,
+            height INTEGER,
+            duration REAL,
+            bit_rate INTEGER,
+            language TEXT,
+            channels INTEGER,
+            channel_layout TEXT,
+            title TEXT,
+            disposition_json TEXT,
+            raw_json TEXT,
+            probed_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE (part_id, stream_index, probe_version)
+        )
+    """)
+    conn.execute('CREATE INDEX idx_media_streams_part ON media_streams (part_id)')
+    conn.execute('CREATE INDEX idx_media_streams_file_key ON media_streams (file_key)')
+
+
 MIGRATIONS = {
     1: migrate_v1_library_index,
     2: migrate_v2_plans_fields_changes,
     3: migrate_v3_jobs_events_watch,
+    4: migrate_v4_c_metadata_registry,
 }

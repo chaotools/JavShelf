@@ -115,3 +115,10 @@
 ---
 
 ![Star History Chart](https://api.star-history.com/svg?repos=Yuukiy/JavSP&type=Date)
+
+## 阶段 C：质量与执行引擎（C01–C11）
+
+- 默认整理流程、旧 YAML 配置、CLI 与 GUI 保持兼容；可选能力：`translation_runtime.max_inflight` 并发限流、`other.max_site_concurrency` 每站请求配额、`summarizer.path.naming_profile: default|jellyfin` 命名预览确认。
+- 缓存连接有界释放、缓存目录归属保护、按字节容量核算；临时失败缓存不覆盖有效结果、超时旧线程不回写。
+- 普通整理与维护共用提交记录；发布前写意图、逐文件记账、中断后重启只确认一次。字段决策证据、演员中心（显示名/目录改名分别确认并可撤销）、FFprobe 只读探测与只读重复检测已提供。
+- 详细说明、验收证据、性能对照与回切步骤见 [docs/releases/phase-c.md](docs/releases/phase-c.md) 与 [docs/development-log-c.md](docs/development-log-c.md)；新增离线基准场景 `--scenario c_stage_quality`。

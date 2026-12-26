@@ -275,11 +275,16 @@ def _static_eligible(site, missing):
     return caps is None or bool(caps & missing)
 
 
-def select_supplemental(candidates, missing_fields, metrics=None, static_order=None, max_sites=None):
-    """按缺少字段挑选补充站点：样本不足用静态顺序，样本足够用字段贡献与近期表现。"""
+def select_supplemental(candidates, missing_fields, metrics=None, static_order=None,
+                        max_sites=None, fallback_all=False):
+    """按缺少字段挑选补充站点：样本不足用静态顺序，样本足够用字段贡献与近期表现。
+
+    fallback_all=True 用于必填字段：静态能力表不完整时，仍按配置顺序尝试剩余站点。
+    """
     missing = {str(field) for field in missing_fields if field}
     remaining = [str(site) for site in candidates]
     selected = []
+    order_index = {str(site): index for index, site in enumerate(static_order or candidates)}
     while remaining and missing:
         if max_sites is not None and len(selected) >= max_sites:
             break
@@ -287,6 +292,8 @@ def select_supplemental(candidates, missing_fields, metrics=None, static_order=N
             ranked = list(metrics.order_supplemental(remaining, missing, static_order))
         else:
             ranked = [site for site in remaining if _static_eligible(site, missing)]
+        if not ranked and fallback_all:
+            ranked = sorted(remaining, key=lambda site: order_index.get(site, len(order_index)))
         if not ranked:
             break
         pick = ranked[0]
@@ -294,11 +301,17 @@ def select_supplemental(candidates, missing_fields, metrics=None, static_order=N
         remaining.remove(pick)
         caps = SITE_FIELD_CAPABILITIES.get(pick)
         if caps is None:
+            if fallback_all:
+                continue
             break
         covered = set(caps)
         if metrics is not None:
             covered |= metrics.observed_fields(pick)
+        changed = bool(covered & missing)
         missing -= covered
+        if fallback_all and not changed:
+            # 站点能力未知/不覆盖该必填字段时仍继续尝试其余站点
+            continue
     return tuple(selected)
 
 

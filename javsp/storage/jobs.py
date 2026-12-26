@@ -76,10 +76,19 @@ def list_events(db, run_id=None, limit=None):
     return events
 
 
-def create_run(db, kind, root=None, plan_id=None, config_hash=None, now=None):
+def create_run(db, kind, root=None, plan_id=None, config_hash=None, now=None, run_id=None):
     now = _now(now)
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
     with db.write() as conn:
+        existing = conn.execute(
+            'SELECT run_id FROM runs WHERE run_id = ?', (run_id,)).fetchone()
+        if existing is not None:
+            conn.execute(
+                'UPDATE runs SET kind = ?, root = COALESCE(?, root), plan_id = COALESCE(?, plan_id), '
+                'status = ?, config_hash = COALESCE(?, config_hash), started_at = COALESCE(started_at, ?) '
+                'WHERE run_id = ?',
+                (kind, root, plan_id, 'running', config_hash, now, run_id))
+            return run_id
         conn.execute(
             'INSERT INTO runs (run_id, kind, root, plan_id, status, config_hash, started_at) '
             'VALUES (?, ?, ?, ?, ?, ?, ?)',

@@ -128,3 +128,35 @@ def file_exists(path) -> bool:
         return os.path.exists(path)
     except OSError:
         return False
+
+
+def sample_digest(path, size=None, sample_bytes=65536) -> str:
+    """只读抽样摘要：读取文件头、中、尾各至多样本字节，避免整文件读取。"""
+    digest = hashlib.sha256()
+    try:
+        st = os.stat(path)
+        total = int(st.st_size if size is None else size)
+    except OSError:
+        return ''
+    try:
+        with open(path, 'rb') as f:
+            if total <= 0:
+                return digest.hexdigest()
+            chunk = max(1, int(sample_bytes or 1))
+            offsets = [0]
+            if total > chunk:
+                middle = max(0, (total // 2) - (chunk // 2))
+                if middle not in offsets:
+                    offsets.append(middle)
+                tail = max(0, total - chunk)
+                if tail not in offsets:
+                    offsets.append(tail)
+            digest.update(str(total).encode('ascii'))
+            for offset in offsets:
+                f.seek(offset)
+                data = f.read(min(chunk, total - offset))
+                digest.update(offset.to_bytes(8, 'big', signed=False))
+                digest.update(data)
+    except OSError:
+        return ''
+    return digest.hexdigest()

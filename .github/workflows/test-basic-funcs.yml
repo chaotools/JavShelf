@@ -43,6 +43,9 @@ jobs:
     - name: Test basic functions and regression
       run: |
         poetry run pytest unittest/test_avid.py unittest/test_file.py unittest/test_func.py unittest/test_lib.py unittest/test_rescrape.py unittest/test_javsp_review.py unittest/test_javsp_followup.py unittest/test_javsp_commit_safety.py unittest/test_javsp_round4.py unittest/test_javsp_round5.py unittest/offline
+    - name: Phase C quality suites
+      run: |
+        poetry run pytest unittest/offline/test_phase_a_review.py unittest/offline/test_c02_bounded_cache.py unittest/offline/test_c03_cache_generation.py unittest/offline/test_c04_commit_boundary.py unittest/offline/test_c05_pipeline_limits.py unittest/offline/test_c06_translation_dispatch.py unittest/offline/test_c07_matcher_fallback.py unittest/offline/test_c08_actor_registry.py unittest/offline/test_c09_media_probe.py unittest/offline/test_c10_naming_profiles.py unittest/offline/test_c11_phase_c_release.py
     - name: Upload log as artifact
       uses: actions/upload-artifact@v4
       if: ${{ always() }}
