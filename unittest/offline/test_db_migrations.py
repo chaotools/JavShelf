@@ -19,7 +19,7 @@ from PIL import Image
 from javsp import __main__ as main
 from javsp.config import Cfg, CrawlerID
 from javsp.storage import db as storage_db
-from javsp.storage.migrations import CACHE_MIGRATIONS
+from javsp.storage.migrations import CACHE_LATEST_VERSION, CACHE_MIGRATIONS
 
 
 def _insert_site_cache(conn, key, value='{"ok": true}'):
@@ -40,7 +40,7 @@ def test_empty_state_dir_creates_cache_database(tmp_path):
     assert cache.path == state_dir / 'cache.db'
     cache.prepare()
     assert cache.path.is_file()
-    assert cache.user_version() == 1
+    assert cache.user_version() == CACHE_LATEST_VERSION
     conn = cache.connection()
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -52,7 +52,7 @@ def test_empty_state_dir_creates_cache_database(tmp_path):
 
     reopened = storage_db.open_cache_database(state_dir=state_dir)
     reopened.prepare()
-    assert reopened.user_version() == 1
+    assert reopened.user_version() == CACHE_LATEST_VERSION
     reopened.close()
 
 
@@ -175,7 +175,7 @@ def test_fresh_database_migration_failure_cleans_up_and_can_retry(tmp_path):
 
     good = storage_db.open_cache_database(state_dir=state_dir)
     good.prepare()
-    assert good.user_version() == 1
+    assert good.user_version() == CACHE_LATEST_VERSION
     assert good.connection().execute(
         "SELECT name FROM sqlite_master WHERE name='site_cache'").fetchone() is not None
     assert good.connection().execute(
@@ -300,7 +300,7 @@ def test_concurrent_instances_prepare_shared_file(tmp_path):
     assert not errors
     final = storage_db.open_cache_database(state_dir=state_dir)
     final.prepare()
-    assert final.user_version() == 1
+    assert final.user_version() == CACHE_LATEST_VERSION
     assert final.connection().execute('SELECT COUNT(*) FROM site_cache').fetchone()[0] == 6
     final.close()
 
@@ -323,7 +323,7 @@ def test_cache_rebuild_and_library_is_separate(tmp_path):
     with pytest.raises(storage_db.DatabaseCorruptError):
         corrupt.prepare()
     corrupt.rebuild()
-    assert corrupt.user_version() == 1
+    assert corrupt.user_version() == CACHE_LATEST_VERSION
     assert corrupt.connection().execute('SELECT COUNT(*) FROM site_cache').fetchone()[0] == 0
     corrupt.close()
 
@@ -428,7 +428,7 @@ def test_entry_bypasses_unavailable_cache_and_keeps_results(entry_sandbox, tmp_p
             assert (state_dir / 'cache.db').is_file()
             conn = sqlite3.connect(state_dir / 'cache.db')
             try:
-                assert conn.execute('PRAGMA user_version').fetchone()[0] == 1
+                assert conn.execute('PRAGMA user_version').fetchone()[0] == CACHE_LATEST_VERSION
             finally:
                 conn.close()
     assert results['disabled'] == results['unavailable'] == results['enabled']

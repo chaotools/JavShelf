@@ -13,6 +13,7 @@ class Storage(BaseConfig):
     state_dir: Path | None = None
     cache_enabled: bool = False
     cache_max_mib: NonNegativeInt = 2048
+    cache_refresh: bool = False
 
 class Scanner(BaseConfig):
     ignored_id_pattern: List[str]

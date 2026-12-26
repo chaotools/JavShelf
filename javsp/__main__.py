@@ -148,6 +148,7 @@ def setup_logging():
 from javsp.lib import resource_path
 from javsp.core import events as event_mod
 from javsp.storage import db as storage_db
+from javsp.storage import cache as storage_cache
 from javsp.nfo import write_nfo, write_movie_json, _atomic_write_text
 from javsp.file import *
 from javsp.func import *
@@ -184,18 +185,20 @@ def import_crawlers():
 
 
 # 爬虫是IO密集型任务，可以通过多线程提升效率
-def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
+def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
     """使用多线程抓取不同网站的数据"""
     if events is None:
         events = getattr(movie, '_event_log', None)
+    cache_store = cache if cache is not None else storage_cache.current_cache()
     active = threading.Event()
     active.set()
 
-    def _emit_site(event_name, site_name, status, attempt, started_at, error_type=None):
+    def _emit_site(event_name, site_name, status, attempt, started_at, error_type=None, cache_hit=None):
         if events is None or not active.is_set():
             return
         elapsed = None if started_at is None else (time.perf_counter() - started_at) * 1000.0
-        event_mod.emit_site(events, movie, site_name, event_name, status, attempt, elapsed, error_type)
+        event_mod.emit_site(events, movie, site_name, event_name, status, attempt, elapsed, error_type,
+                            cache=cache_hit)
 
     def _new_attempt_info(template: MovieInfo) -> MovieInfo:
         """按原始编号构建独立对象，避免失败尝试的残留字段影响重试"""
@@ -208,14 +211,41 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
             attempt = MovieInfo(template.dvdid)
         return attempt
 
-    def wrapper(parser, info: MovieInfo, retry, site=None):
+    def wrapper(parser, info: MovieInfo, retry, site=None, cache_key=None):
         """对抓取器函数进行包装，便于更新提示信息和自动重试"""
         crawler_name = threading.current_thread().name
         site_name = site or crawler_name
+        use_cache = cache_store is not None and bool(cache_key)
+        if use_cache:
+            cached = cache_store.site_get(cache_key)
+            if cached:
+                kind = cached.get('kind')
+                if kind == 'ok':
+                    for key, value in (cached.get('fields') or {}).items():
+                        setattr(info, key, copy.deepcopy(value))
+                    setattr(info, 'success', True)
+                    _crawler_success(site_name)
+                    if isinstance(tqdm_bar, tqdm):
+                        tqdm_bar.set_description(f'{crawler_name}: 缓存命中')
+                    _emit_site('site_finished', site_name, 'success', 1, time.perf_counter(),
+                               cache_hit='hit')
+                    return
+                if kind == 'not_found':
+                    _crawler_success(site_name, 'not_found')
+                    _emit_site('site_finished', site_name, 'not_found', 1, time.perf_counter(),
+                               cache_hit='hit')
+                    return
+                if kind == 'error':
+                    cached_status = cached.get('status') or 'network_error'
+                    _crawler_failure(site_name, cached_status)
+                    _emit_site('site_finished', site_name, cached_status, 1, time.perf_counter(),
+                               cached.get('error_type'), cache_hit='hit')
+                    return
         if _crawler_is_disabled(site_name):
             _crawler_record(site_name, 'skipped')
             _emit_site('site_finished', site_name, 'skipped', 0, None)
             return
+        cache_label = 'miss' if use_cache else None
         attempts = max(1, int(retry))
         for cnt in range(attempts):
             attempt_no = cnt + 1
@@ -231,12 +261,18 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
                 _crawler_success(site_name)
                 if isinstance(tqdm_bar, tqdm):
                     tqdm_bar.set_description(f'{crawler_name}: 抓取完成')
-                _emit_site('site_finished', site_name, 'success', attempt_no, attempt_started)
+                if use_cache:
+                    cache_store.site_put(cache_key, 'ok', storage_cache.site_fields_from_info(info))
+                _emit_site('site_finished', site_name, 'success', attempt_no, attempt_started,
+                           cache_hit=cache_label)
                 break
             except MovieNotFoundError as e:
                 logger.debug(e)
                 _crawler_success(site_name, 'not_found')
-                _emit_site('site_finished', site_name, 'not_found', attempt_no, attempt_started, type(e).__name__)
+                if use_cache:
+                    cache_store.site_put(cache_key, 'not_found')
+                _emit_site('site_finished', site_name, 'not_found', attempt_no, attempt_started,
+                           type(e).__name__, cache_hit=cache_label)
                 break
             except MovieDuplicateError as e:
                 logger.exception(e)
@@ -246,7 +282,11 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
             except (SiteBlocked, SitePermissionError, CredentialError) as e:
                 logger.error(e)
                 _crawler_failure(site_name, 'blocked')
-                _emit_site('site_finished', site_name, 'blocked', attempt_no, attempt_started, type(e).__name__)
+                if use_cache:
+                    cache_store.site_put(cache_key, 'error', status='blocked',
+                                         error_type=type(e).__name__)
+                _emit_site('site_finished', site_name, 'blocked', attempt_no, attempt_started,
+                           type(e).__name__, cache_hit=cache_label)
                 break
             except requests.exceptions.RequestException as e:
                 logger.debug(f'{crawler_name}: 网络错误，正在重试 ({cnt+1}/{attempts}): \n{repr(e)}')
@@ -254,7 +294,11 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
                     tqdm_bar.set_description(f'{crawler_name}: 网络错误，正在重试')
                 if cnt + 1 >= attempts:
                     _crawler_failure(site_name, 'network_error')
-                    _emit_site('site_finished', site_name, 'network_error', attempt_no, attempt_started, type(e).__name__)
+                    if use_cache:
+                        cache_store.site_put(cache_key, 'error', status='network_error',
+                                             error_type=type(e).__name__)
+                    _emit_site('site_finished', site_name, 'network_error', attempt_no, attempt_started,
+                               type(e).__name__, cache_hit=cache_label)
                 else:
                     _emit_site('site_retry', site_name, 'retry', attempt_no, attempt_started, type(e).__name__)
             except Exception as e:
@@ -274,6 +318,22 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
             i.dvdid = None
         for i in Cfg().crawler.selection.normal:
             all_info[i.value] = MovieInfo(movie.dvdid)
+    def _cache_key_for(site_name, info_obj, mod_obj):
+        if cache_store is None:
+            return None
+        try:
+            if info_obj.dvdid:
+                id_type, value = 'dvdid', info_obj.dvdid
+            else:
+                id_type, value = 'cid', info_obj.cid
+            return storage_cache.make_site_cache_key(
+                site_name, id_type, value,
+                parser_version=storage_cache.site_parser_version(mod_obj),
+                language=storage_cache.site_language(),
+                account_scope=storage_cache.site_result_scope(site_name))
+        except Exception:
+            return None
+
     thread_pool = []
     for mod_partial, info in all_info.items():
         mod = f"javsp.web.{mod_partial}"
@@ -282,12 +342,16 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None):
             logger.warning(f'抓取器模块无效或加载失败: {mod}')
             continue
         parser = getattr(mod_obj, 'parse_clean_data', None) or getattr(mod_obj, 'parse_data')
+        cache_key = _cache_key_for(mod_partial, info, mod_obj)
         # 将all_info中的info实例传递给parser，parser抓取完成后，info实例的值已经完成更新
         # TODO: 抓取器如果带有parse_data_raw，说明它已经自行进行了重试处理，此时将重试次数设置为1
         if hasattr(mod_obj, 'parse_data_raw'):
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, 1, mod_partial), daemon=True)
+            th = threading.Thread(target=wrapper, name=mod,
+                                  args=(parser, info, 1, mod_partial, cache_key), daemon=True)
         else:
-            th = threading.Thread(target=wrapper, name=mod, args=(parser, info, Cfg().network.retry, mod_partial), daemon=True)
+            th = threading.Thread(target=wrapper, name=mod,
+                                  args=(parser, info, Cfg().network.retry, mod_partial, cache_key),
+                                  daemon=True)
         th.start()
         thread_pool.append((th, mod_partial))
     # 等待所有线程结束：整部影片共用一个截止时间，超时线程的结果不进入本轮汇总
@@ -991,10 +1055,33 @@ def _download_pic_safely(url, dest_path):
     ext = os.path.splitext(dest_path)[1] or '.jpg'
     fd, tmp_path = tempfile.mkstemp(prefix='.javsp_pic_', suffix=ext, dir=directory)
     os.close(fd)
+    cache_store = storage_cache.current_cache()
+    cache_key = None
     try:
+        if cache_store is not None:
+            try:
+                cache_key = storage_cache.make_image_cache_key(url, variant='original')
+                cached = cache_store.image_get(cache_key)
+            except Exception:
+                cached = None
+            if cached is not None:
+                try:
+                    shutil.copyfile(cached, tmp_path)
+                    if valid_pic(tmp_path):
+                        os.replace(tmp_path, dest_path)
+                        size = os.path.getsize(dest_path)
+                        return {'total': size, 'elapsed': 0.0, 'rate': 0.0}
+                    cache_store.refresh_image(cache_key)
+                except OSError:
+                    pass
         info = download(url, tmp_path)
         if not valid_pic(tmp_path):
             return None
+        if cache_store is not None and cache_key:
+            try:
+                cache_store.image_put(cache_key, tmp_path, ext=os.path.splitext(url.split('?')[0])[1] or ext)
+            except Exception:
+                pass
         os.replace(tmp_path, dest_path)
         return info
     finally:
@@ -1598,10 +1685,15 @@ def entry():
     session = event_mod.new_event_log()
     previous_log = event_mod.activate_log(session)
     cache_db = None
+    cache_store = None
+    previous_cache = None
     try:
         session.start_run()
         # 缓存库不可用时返回 None，正常整理流程绕过缓存继续
         cache_db = storage_db.prepare_cache_database(Cfg().storage)
+        if cache_db is not None:
+            cache_store = storage_cache.create_cache_store(cache_db, Cfg().storage)
+            previous_cache = storage_cache.activate_cache(cache_store)
         os.chdir(root)
 
         print(f'扫描影片文件...')
@@ -1629,6 +1721,9 @@ def entry():
     finally:
         session.close()
         event_mod.deactivate_log(previous_log)
+        if cache_store is not None:
+            cache_store.log_stats()
+            storage_cache.deactivate_cache(previous_cache)
         if cache_db is not None:
             cache_db.close()
 

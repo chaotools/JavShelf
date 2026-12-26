@@ -49,6 +49,12 @@ def migrate_v1_initial(conn):
     conn.execute('CREATE INDEX idx_image_index_last_used ON image_index (last_used_at)')
 
 
+def migrate_v2_image_digest(conn):
+    """图片索引增加内容摘要列，读取缓存文件前校验内容身份。"""
+    conn.execute('ALTER TABLE image_index ADD COLUMN content_digest TEXT')
+
+
 MIGRATIONS = {
     1: migrate_v1_initial,
+    2: migrate_v2_image_digest,
 }

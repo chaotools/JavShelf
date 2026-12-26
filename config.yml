@@ -209,5 +209,7 @@ storage:
   state_dir: null
   # 是否启用本地缓存（A 阶段默认关闭）
   cache_enabled: false
-  # 缓存容量上限（MiB）
+  # 缓存容量上限（MiB，0 表示不保留缓存）
   cache_max_mib: 2048
+  # 强制刷新：忽略已有缓存重新抓取并更新（只影响本次运行）
+  cache_refresh: false

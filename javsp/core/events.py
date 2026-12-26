@@ -308,12 +308,14 @@ def emit_stage(log, movie, stage, started_at, status, **fields):
                     elapsed_ms=elapsed_ms, **payload, **fields)
 
 
-def emit_site(log, movie, site, event, status, attempt, elapsed_ms=None, error_type=None):
+def emit_site(log, movie, site, event, status, attempt, elapsed_ms=None, error_type=None,
+              cache=None):
     if log is None:
         return None
     payload = movie_event_fields(movie)
     return log.emit(stage='crawl', event=event, status=status, site=site,
-                    attempt=attempt, elapsed_ms=elapsed_ms, error_type=error_type, **payload)
+                    attempt=attempt, elapsed_ms=elapsed_ms, error_type=error_type,
+                    cache=cache, **payload)
 
 
 def emit_scan_finished(log, started_at, status, movies_recognized=None, files_failed=None,

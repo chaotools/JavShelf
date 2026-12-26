@@ -7,6 +7,8 @@ from javsp.storage.migrations.cache import MIGRATIONS as CACHE_MIGRATIONS
 
 LIBRARY_MIGRATIONS: dict = {}
 
+CACHE_LATEST_VERSION = max(CACHE_MIGRATIONS)
+
 _REGISTRY = {
     'cache': CACHE_MIGRATIONS,
     'library': LIBRARY_MIGRATIONS,
