@@ -34,12 +34,23 @@ def parse_data(movie: MovieInfo):
     if page_title and page_title[0].startswith('404 Page Not Found!'):
         raise MovieNotFoundError(__name__, movie.dvdid)
 
-    container = html.xpath("//div[@class='container']")[0]
-    title = container.xpath("h3/text()")[0]
-    cover = container.xpath("//a[@class='bigImage']/img/@src")[0]
+    containers = html.xpath("//div[@class='container']")
+    if not containers:
+        raise WebsiteError(f'JavBus: 页面结构异常（可能触发了验证或站点改版）: {url}')
+    container = containers[0]
+    title_tags = container.xpath("h3/text()")
+    cover_tags = container.xpath("//a[@class='bigImage']/img/@src")
+    info_tags = container.xpath("//div[@class='col-md-3 info']")
+    if not title_tags or not cover_tags or not info_tags:
+        raise WebsiteError(f'JavBus: 页面内容不完整（可能触发了验证或站点改版）: {url}')
+    title = title_tags[0]
+    cover = cover_tags[0]
     preview_pics = container.xpath("//div[@id='sample-waterfall']/a/@href")
-    info = container.xpath("//div[@class='col-md-3 info']")[0]
-    dvdid = info.xpath("p/span[text()='識別碼:']")[0].getnext().text
+    info = info_tags[0]
+    dvdid_tags = info.xpath("p/span[text()='識別碼:']")
+    if not dvdid_tags:
+        raise WebsiteError(f'JavBus: 页面缺少番号信息（可能触发了验证或站点改版）: {url}')
+    dvdid = dvdid_tags[0].getnext().text.strip()
     publish_tags = info.xpath("p/span[text()='發行日期:']")
     publish_date = publish_tags[0].tail.strip() if publish_tags and publish_tags[0].tail else ''
     duration_tags = info.xpath("p/span[text()='長度:']")
@@ -69,7 +80,8 @@ def parse_data(movie: MovieInfo):
             movie.uncensored = True
             genre_id.append('uncensored-' + pre_id)
         else:
-            movie.uncensored = False
+            if movie.uncensored is None:
+                movie.uncensored = False
             genre_id.append(pre_id)
     # JavBus的磁力链接是依赖js脚本加载的，无法通过静态网页来解析
     # actress, actress_pics
@@ -78,8 +90,10 @@ def parse_data(movie: MovieInfo):
     for tag in actress_tags:
         name = tag.get('title')
         pic_url = tag.get('src')
+        if not name:
+            continue
         actress.append(name)
-        if not pic_url.endswith('nowprinting.gif'):     # 略过默认的头像
+        if pic_url and not pic_url.endswith('nowprinting.gif'):     # 略过默认的头像
             actress_pics[name] = pic_url
     # 整理数据并更新movie的相应属性
     movie.url = f'{permanent_url}/{movie.dvdid}'

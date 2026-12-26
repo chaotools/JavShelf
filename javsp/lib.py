@@ -17,11 +17,12 @@ def re_escape(s: str) -> str:
 
 def resource_path(path: str) -> str:
     """获取一个随代码打包的文件在解压后的路径"""
-    if getattr(sys, "frozen", False):
+    if os.path.isabs(path):
         return path
-    else:
-        path_joined = Path(__file__).parent.parent / path
-        return str(path_joined)
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable).resolve().parent / path)
+    path_joined = Path(__file__).parent.parent / path
+    return str(path_joined)
 
 
 def strftime_to_minutes(s: str) -> int:

@@ -4,10 +4,8 @@ import os
 import re
 import logging
 import lxml.html
-import requests
 
-
-from javsp.web.base import resp2html
+from javsp.web.base import resp2html, request_get
 from javsp.web.exceptions import *
 from javsp.config import Cfg
 from javsp.datatype import MovieInfo
@@ -15,7 +13,7 @@ from javsp.datatype import MovieInfo
 
 logger = logging.getLogger(__name__)
 base_path = str(Cfg().crawler.fc2fan_local_path)
-use_local_mirror = os.path.exists(base_path)
+use_local_mirror = Cfg().crawler.fc2fan_local_path is not None and os.path.exists(base_path)
 
 
 def parse_data(movie: MovieInfo):
@@ -27,11 +25,12 @@ def parse_data(movie: MovieInfo):
         html = lxml.html.parse(html_file)
     else:
         url = f"https://fc2club.top/html/{movie.dvdid}.html"
-        r = requests.get(url)
+        r = request_get(url, delay_raise=True)
         if r.status_code == 404:
             raise MovieNotFoundError(__name__, movie.dvdid)
         elif r.text == '':
             raise WebsiteError(f'fc2fan: 站点不可用 (HTTP {r.status_code}): {url}')
+        r.raise_for_status()
         html = resp2html(r)
     try:
         container = html.xpath("//div[@class='col-sm-8']")[0]

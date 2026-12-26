@@ -1,5 +1,6 @@
 """从JavLibrary抓取数据"""
 import logging
+import threading
 from urllib.parse import urlsplit
 
 
@@ -12,6 +13,7 @@ from javsp.datatype import  MovieInfo
 
 # 初始化Request实例
 request = Request(use_scraper=True)
+_init_lock = threading.Lock()
 
 logger = logging.getLogger(__name__)
 permanent_url = 'https://www.javlibrary.com'
@@ -35,12 +37,12 @@ def init_network_cfg():
             try:
                 resp = request.get(url, delay_raise=True)
                 if resp.status_code == 200:
-                    request.timeout = Cfg().network.timeout.seconds
+                    request.timeout = Cfg().network.timeout.total_seconds()
                     return url
             except Exception as e:
                 logger.debug(f"Fail to connect to '{url}': {e}")
     logger.warning('无法绕开JavLib的反爬机制')
-    request.timeout = Cfg().network.timeout.seconds
+    request.timeout = Cfg().network.timeout.total_seconds()
     return permanent_url
 
 
@@ -49,8 +51,10 @@ def parse_data(movie: MovieInfo):
     """解析指定番号的影片数据"""
     global base_url
     if not base_url:
-        base_url = init_network_cfg()
-        logger.debug(f"JavLib网络配置: {base_url}, proxy={request.proxies}")
+        with _init_lock:
+            if not base_url:
+                base_url = init_network_cfg()
+                logger.debug(f"JavLib网络配置: {base_url}, proxy={request.proxies}")
     url = new_url = f'{base_url}/cn/vl_searchbyid.php?keyword={movie.dvdid}'
     resp = request.get(url)
     html = resp2html(resp)

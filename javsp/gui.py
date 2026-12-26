@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import json
+import codecs
 import tempfile
 import subprocess
 import urllib.request
@@ -69,10 +70,12 @@ class MainWindow(QMainWindow):
 
         self.proc = None
         self.server_proc = None
+        self.server_log_file = None
         self.service_started = False
         self.state = 'idle'  # idle / starting_service / running
         self.log_offset = 0
         self.log_buffer = ''
+        self.log_decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self.total = 0
         self.done = 0
         self.failed = []
@@ -302,6 +305,7 @@ class MainWindow(QMainWindow):
         self.total = 0
         self.done = 0
         self.log_buffer = ''
+        self.log_decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self.stop_requested = False
         self.failures_list.clear()
         self.fail_group.setTitle('失败列表（0）')
@@ -409,18 +413,28 @@ class MainWindow(QMainWindow):
         if not exe.exists() or not model.exists():
             return False
         try:
-            server_log = open(self.local_ai / 'server.log', 'ab')
+            self.server_log_file = open(self.local_ai / 'server.log', 'ab')
             self.server_proc = subprocess.Popen(
                 [str(exe), '-m', str(model), '--host', '127.0.0.1', '--port', '8080',
                  '-ngl', '99', '-c', '4096', '--reasoning-budget', '0', '--no-webui',
                  '--alias', 'sakura-8b'],
-                cwd=str(exe.parent), stdout=server_log, stderr=subprocess.STDOUT,
+                cwd=str(exe.parent), stdout=self.server_log_file, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
             self.service_started = True
             return True
         except Exception as e:
+            self._close_server_log()
             self._append_log(f'启动翻译服务失败：{e}')
             return False
+
+    def _close_server_log(self):
+        f = self.server_log_file
+        self.server_log_file = None
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
 
     def _stop_translation_server(self):
         proc = self.server_proc
@@ -434,6 +448,7 @@ class MainWindow(QMainWindow):
                     proc.kill()
                 except Exception:
                     pass
+        self._close_server_log()
         if self.service_started:
             self.service_started = False
             self.service_label.setText('翻译服务：已停止')
@@ -493,7 +508,7 @@ class MainWindow(QMainWindow):
             return
         if not data:
             return
-        self.log_buffer += data.decode('utf-8', errors='replace')
+        self.log_buffer += self.log_decoder.decode(data)
         lines = self.log_buffer.split('\n')
         self.log_buffer = lines.pop()
         for line in lines:
@@ -561,6 +576,11 @@ class MainWindow(QMainWindow):
 
     def _save_failures(self):
         if self.last_run is None:
+            return
+        mode = self.last_run.get('mode')
+        if not self.failed_items and mode in ('fill_fanarts', 'update_thumbs'):
+            # 维护工具本轮没有失败时不覆盖之前的重刮失败列表
+            self._update_retry_button()
             return
         data = {
             'time': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -641,6 +661,7 @@ class MainWindow(QMainWindow):
 
     def _reset_idle(self):
         self.state = 'idle'
+        self.timer.stop()
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self._update_retry_button()

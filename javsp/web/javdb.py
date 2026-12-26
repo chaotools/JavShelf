@@ -66,6 +66,15 @@ def _get_cookies_pool():
     return _cookies_pool
 
 
+def _take_cookie():
+    """线程安全地取出一个可用Cookie"""
+    _get_cookies_pool()
+    with _cookies_lock:
+        if _cookies_pool:
+            return _cookies_pool.pop()
+    return None
+
+
 def get_html_wrapper(url, _retried=False):
     """包装外发的request请求并负责转换为可xpath的html，同时处理Cookies无效等问题"""
     r = _get_request().get(url, delay_raise=True)
@@ -78,9 +87,8 @@ def get_html_wrapper(url, _retried=False):
                 _set_request(_new_request())
                 return get_html_wrapper(url, _retried=True)
             # 新会话仍被要求登录，再尝试读取浏览器中的登录Cookies
-            cookies_pool = _get_cookies_pool()
-            if len(cookies_pool) > 0:
-                item = cookies_pool.pop()
+            item = _take_cookie()
+            if item:
                 # 更换Cookies时需要创建新的request实例，否则cloudscraper会保留它内部第一次发起网络访问时获得的Cookies
                 _set_request(_new_request(item['cookies']))
                 cookies_source = (item['profile'], item['site'])
@@ -148,27 +156,36 @@ def parse_data(movie: MovieInfo):
     html = get_html_wrapper(f'{base_url}/search?q={movie.dvdid}')
     ids = list(map(str.lower, html.xpath("//div[@class='video-title']/strong/text()")))
     movie_urls = html.xpath("//a[@class='box']/@href")
-    match_count = len([i for i in ids if i == movie.dvdid.lower()])
+    matching = [i for i, avid in enumerate(ids) if avid == movie.dvdid.lower()]
+    match_count = len(matching)
     if match_count == 0:
         raise MovieNotFoundError(__name__, movie.dvdid, ids)
-    elif match_count == 1:
-        index = ids.index(movie.dvdid.lower())
-        new_url = movie_urls[index]
-        try:
-            html2 = get_html_wrapper(new_url)
-        except (SitePermissionError, CredentialError):
-            # 不开VIP不让看，过分。决定榨出能获得的信息，毕竟有时候只有这里能找到标题和封面
-            box = html.xpath("//a[@class='box']")[index]
-            movie.url = new_url
-            movie.title = box.get('title')
-            movie.cover = box.xpath("div/img/@src")[0]
-            score_str = box.xpath("div[@class='score']/span/span")[0].tail
-            score = re.search(r'([\d.]+)分', score_str).group(1)
-            movie.score = "{:.2f}".format(float(score)*2)
-            movie.publish_date = box.xpath("div[@class='meta']/text()")[0].strip()
-            return
-    else:
-        raise MovieDuplicateError(__name__, movie.dvdid, match_count)
+    if match_count > 1:
+        # 同番号重复条目（常见于 -UC 版本），取第一条，避免整站放弃
+        logger.warning(f"JavDB: '{movie.dvdid}' 存在 {match_count} 个完全匹配结果，使用第一个")
+    index = matching[0]
+    new_url = movie_urls[index]
+    try:
+        html2 = get_html_wrapper(new_url)
+    except (SitePermissionError, CredentialError):
+        # 不开VIP不让看，过分。决定榨出能获得的信息，毕竟有时候只有这里能找到标题和封面
+        box = html.xpath("//a[@class='box']")[index]
+        movie.url = new_url
+        title = box.get('title') or box.xpath("string(div[@class='video-title'])").strip()
+        if title:
+            movie.title = title
+        cover = box.xpath("div/img/@src")
+        if cover:
+            movie.cover = cover[0]
+        score_nodes = box.xpath("div[@class='score']/span/span")
+        if score_nodes and score_nodes[0].tail:
+            score_match = re.search(r'([\d.]+)分', score_nodes[0].tail)
+            if score_match:
+                movie.score = "{:.2f}".format(float(score_match.group(1))*2)
+        meta_nodes = box.xpath("div[@class='meta']/text()")
+        if meta_nodes:
+            movie.publish_date = meta_nodes[0].strip()
+        return
 
     container = html2.xpath("/html/body/section/div/div[@class='video-detail']")[0]
     info = container.xpath("//nav[@class='panel movie-panel-info']")[0]
@@ -250,7 +267,6 @@ def parse_clean_data(movie: MovieInfo):
                 movie.cover = None
     except SiteBlocked:
         raise
-        logger.error('JavDB: 可能触发了反爬虫机制，请稍后再试')
     if movie.genre_id and (not movie.genre_id[0].startswith('fc2?')):
         movie.genre_norm = genre_map.map(movie.genre_id)
         movie.genre_id = None   # 没有别的地方需要再用到，清空genre id（表明已经完成转换）

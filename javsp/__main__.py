@@ -35,6 +35,7 @@ _CRAWLER_STATS = {}
 _CRAWLER_CONSECUTIVE_FAILURES = {}
 _CRAWLER_DISABLED = {}
 _CRAWLER_FAILURE_THRESHOLD = 3
+_CRAWLER_COOLDOWN_SECONDS = 120
 _CRAWLER_OUTCOME_LABELS = {
     'success': '成功',
     'not_found': '未找到',
@@ -74,16 +75,27 @@ def _crawler_failure(site, outcome):
         count = _CRAWLER_CONSECUTIVE_FAILURES.get(site, 0) + 1
         _CRAWLER_CONSECUTIVE_FAILURES[site] = count
         if count >= _CRAWLER_FAILURE_THRESHOLD and site not in _CRAWLER_DISABLED:
-            _CRAWLER_DISABLED[site] = outcome
+            _CRAWLER_DISABLED[site] = {'until': time.time() + _CRAWLER_COOLDOWN_SECONDS, 'outcome': outcome}
             disabled_now = True
     if disabled_now:
         label = _CRAWLER_OUTCOME_LABELS.get(outcome, outcome)
-        logger.warning(f'{site}: 连续 {_CRAWLER_FAILURE_THRESHOLD} 次{label}，本轮后续将跳过该站点')
+        logger.warning(f'{site}: 连续 {_CRAWLER_FAILURE_THRESHOLD} 次{label}，暂停 {_CRAWLER_COOLDOWN_SECONDS} 秒后重试该站点')
 
 
 def _crawler_is_disabled(site):
+    expired = False
     with _CRAWLER_STATS_LOCK:
-        return site in _CRAWLER_DISABLED
+        entry = _CRAWLER_DISABLED.get(site)
+        if not entry:
+            return False
+        if time.time() < entry['until']:
+            return True
+        del _CRAWLER_DISABLED[site]
+        _CRAWLER_CONSECUTIVE_FAILURES[site] = 0
+        expired = True
+    if expired:
+        logger.info(f'{site}: 熔断冷却结束，恢复尝试')
+    return False
 
 
 def log_crawler_stats():
@@ -100,9 +112,10 @@ def log_crawler_stats():
         parts.append(f'{site}（{detail}）')
     logger.info('站点统计: ' + '；'.join(parts))
     if disabled:
-        skipped = '、'.join(f'{site}（{_CRAWLER_OUTCOME_LABELS.get(outcome, outcome)}）'
-                           for site, outcome in sorted(disabled.items()))
-        logger.info('本轮已熔断跳过: ' + skipped)
+        skipped = '、'.join(
+            f"{site}（{_CRAWLER_OUTCOME_LABELS.get(info.get('outcome'), info.get('outcome'))}）"
+            for site, info in sorted(disabled.items()))
+        logger.info('本轮熔断冷却中的站点: ' + skipped)
 
 
 def setup_logging():
@@ -715,7 +728,19 @@ def fill_missing_fanarts(root: str):
             continue
         fanart_dir = os.path.join(dirpath, 'extrafanart')
         if os.path.isdir(fanart_dir):
-            if any(f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')) for f in os.listdir(fanart_dir)):
+            has_valid = False
+            for f in os.listdir(fanart_dir):
+                fp = os.path.join(fanart_dir, f)
+                if not os.path.isfile(fp) or not f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
+                    continue
+                if valid_pic(fp):
+                    has_valid = True
+                    break
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+            if has_valid:
                 continue
         try:
             with open(os.path.join(dirpath, 'movie.json'), encoding='utf-8') as f:
@@ -751,14 +776,24 @@ def fill_missing_fanarts(root: str):
         for i, pic_url in enumerate(pics):
             ext = os.path.splitext(pic_url.split('?')[0])[1] or '.jpg'
             dest = os.path.join(target_dir, f'{i}{ext}')
+            tmp_dest = dest + '.part'
             try:
-                download(pic_url, dest)
-                if valid_pic(dest):
+                download(pic_url, tmp_dest)
+                if valid_pic(tmp_dest):
+                    os.replace(tmp_dest, dest)
                     ok_any = True
                 else:
                     logger.warning(f'下载剧照{i}: {pic_url}失败（图片无效）')
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
             except Exception as e:
                 logger.warning(f'下载剧照{i}: {pic_url}失败: {e}')
+                try:
+                    os.remove(tmp_dest)
+                except OSError:
+                    pass
             if interval > 0:
                 time.sleep(interval)
         if not ok_any:
@@ -926,6 +961,23 @@ def rename_actress_dirs(root):
         logger.info(f'共重命名 {renamed} 个女优目录')
 
 
+def cleanup_empty_dirs(root):
+    """清理整理目录下没有任何文件的空文件夹（由历史空目录/改名残留产生）"""
+    root = os.path.abspath(root)
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        if os.path.abspath(dirpath) == root:
+            continue
+        try:
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+                removed += 1
+        except OSError:
+            pass
+    if removed:
+        logger.info(f'清理空文件夹 {removed} 个')
+
+
 def download_cover(covers, fanart_path, big_covers=[]):
     """下载封面图片"""
     # 优先下载高清封面
@@ -1022,9 +1074,10 @@ def entry():
     if Cfg().scanner.manual:
         reviewMovieID(movies, root)
     processed = RunNormalMode(movies)
-    if (not Cfg().summarizer.move_files and Cfg().translator.engine
-            and getattr(Cfg().translator.fields, 'actress', False)):
-        rename_actress_dirs(os.getcwd())
+    if not Cfg().summarizer.move_files:
+        if (Cfg().translator.engine and getattr(Cfg().translator.fields, 'actress', False)):
+            rename_actress_dirs(os.getcwd())
+        cleanup_empty_dirs(os.getcwd())
 
     sys.exit(0 if processed else 1)
 

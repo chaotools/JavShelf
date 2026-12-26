@@ -139,9 +139,85 @@ def test_crawler_circuit_breaker_and_stats(caplog):
             main_mod.log_crawler_stats()
         assert '站点统计' in caplog.text
         assert 'airav' in caplog.text
-        assert '本轮已熔断跳过' in caplog.text
+        assert '本轮熔断冷却中的站点' in caplog.text
+        # 冷却到期后自动恢复
+        main_mod._CRAWLER_DISABLED['airav']['until'] = 0
+        assert not main_mod._crawler_is_disabled('airav')
     finally:
         main_mod.reset_crawler_stats()
+
+
+def test_resource_path_frozen(tmp_path, monkeypatch):
+    import sys
+    from javsp import lib
+    exe = tmp_path / 'dist' / 'JavSP.exe'
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    monkeypatch.setattr(sys, 'executable', str(exe))
+    assert lib.resource_path('image/unc_mark.png') == str(exe.parent / 'image' / 'unc_mark.png')
+
+
+def test_javbus_empty_page_raises_website_error(monkeypatch):
+    import lxml.html
+    from javsp.web import javbus
+    from javsp.web.exceptions import WebsiteError
+
+    class Resp:
+        url = 'https://www.javbus.com/ABC-123'
+        text = ''
+
+    monkeypatch.setattr(javbus, 'request_get', lambda *a, **k: Resp())
+    monkeypatch.setattr(javbus, 'resp2html', lambda resp: lxml.html.fromstring(
+        '<html><head><title>ok</title></head><body></body></html>'))
+    movie = MovieInfo('ABC-123')
+    with pytest.raises(WebsiteError):
+        javbus.parse_data(movie)
+
+
+def test_javdb_duplicate_uses_first_and_tolerates_login_redirect(monkeypatch):
+    import lxml.html
+    from javsp.web import javdb
+    from javsp.web.exceptions import CredentialError
+
+    search_html = lxml.html.fromstring('''
+    <html><body>
+      <a class="box" href="/v/AAA" title="Title1">
+        <div class="video-title"><strong>ABC-123</strong></div>
+        <div class="score"><span><span>8.5分</span></span></div>
+        <div class="meta">2024-01-01</div>
+        <div><img src="https://example.com/1.jpg"></div>
+      </a>
+      <a class="box" href="/v/BBB" title="Title2">
+        <div class="video-title"><strong>ABC-123</strong></div>
+      </a>
+    </body></html>''')
+
+    def fake_get(url, _retried=False):
+        if '/search' in url:
+            return search_html
+        raise CredentialError('need login')
+
+    monkeypatch.setattr(javdb, 'get_html_wrapper', fake_get)
+    movie = MovieInfo('ABC-123')
+    javdb.parse_data(movie)
+    assert movie.title == 'Title1'
+    assert movie.cover == 'https://example.com/1.jpg'
+    assert movie.publish_date == '2024-01-01'
+
+
+def test_translate_plot_keeps_original_on_empty_result(monkeypatch):
+    info = MovieInfo('SSIS-365')
+    info.title = '原标题'
+    info.plot = '原始简介'
+    info.actress = []
+
+    def empty_translate(text, engine, actress=[], prompt=None):
+        return {'trans': ''}
+
+    monkeypatch.setattr(translate_mod, 'translate', empty_translate)
+    translate_mod.translate_movie_info(info)
+    assert info.title == '原标题'
+    assert info.plot == '原始简介'
+    assert not hasattr(info, 'ori_plot')
 
 
 def test_fill_missing_fanarts(tmp_path, monkeypatch):

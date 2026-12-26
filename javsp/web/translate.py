@@ -191,25 +191,38 @@ def translate_actress_names(names, engine) -> dict:
         return mapping
     with _ACTRESS_CACHE_LOCK:
         cache = _load_actress_cache()
-        changed = False
-        for name in names:
-            if not name:
-                continue
-            key = name.strip()
-            if not key:
-                continue
-            if cache.get(key):
-                mapping[name] = cache[key]
-                continue
-            translated = _translate_actress_key(key, engine)
-            if not translated:
-                translated = key
-            mapping[name] = translated
-            if translated != key:
-                cache[key] = translated
-                changed = True
-        if changed:
-            _save_actress_cache(cache)
+    pending = []
+    seen = set()
+    for name in names:
+        if not name:
+            continue
+        key = name.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        if cache.get(key):
+            mapping[name] = cache[key]
+        else:
+            pending.append(name)
+    new_entries = {}
+    for name in pending:
+        key = name.strip()
+        translated = _translate_actress_key(key, engine)
+        if not translated:
+            translated = key
+        mapping[name] = translated
+        if translated != key:
+            new_entries[key] = translated
+    if new_entries:
+        with _ACTRESS_CACHE_LOCK:
+            latest = _load_actress_cache()
+            changed = False
+            for key, value in new_entries.items():
+                if latest.get(key) != value:
+                    latest[key] = value
+                    changed = True
+            if changed:
+                _save_actress_cache(latest)
     return mapping
 
 
@@ -232,12 +245,12 @@ def translate_movie_info(info: MovieInfo):
     # 翻译简介
     if info.plot and Cfg().translator.fields.plot:
         result = translate(info.plot, Cfg().translator.engine, info.actress)
-        if 'trans' in result:
+        if result.get('trans'):
             # 只有翻译过plot的影片才可能需要ori_plot属性，因此在运行时动态添加，而不添加到类型定义里
             setattr(info, 'ori_plot', info.plot)
             info.plot = result['trans']
         else:
-            logger.warning('翻译简介时出错，保留原文: ' + result['error'])
+            logger.warning('翻译简介时出错，保留原文: ' + result.get('error', '翻译结果为空'))
     # 翻译女优名（用于生成的中文目录名和NFO演员名）
     if getattr(Cfg().translator.fields, 'actress', False) and info.actress:
         try:
@@ -362,7 +375,7 @@ def baidu_translate(texts, app_id, api_key, to='zh'):
     wait = 1.0 - (now - last_access)
     if wait > 0:
         time.sleep(wait)
-    r = requests.post(api_url, params=payload, headers=headers)
+    r = requests.post(api_url, params=payload, headers=headers, timeout=30)
     result = r.json()
     baidu_translate._last_access = time.perf_counter()
     return result
@@ -379,7 +392,7 @@ def bing_translate(texts, api_key, to='zh-Hans'):
         'X-ClientTraceId': str(uuid.uuid4())
     }
     body = [{'text': texts}]
-    r = requests.post(api_url, params=params, headers=headers, json=body)
+    r = requests.post(api_url, params=params, headers=headers, json=body, timeout=30)
     result = r.json()
     return result
 
@@ -392,11 +405,11 @@ def google_trans(texts, to='zh_CN'):
     global _google_trans_wait
     url = f"https://translate.google.com.hk/translate_a/single?client=gtx&dt=t&dj=1&ie=UTF-8&sl=auto&tl={to}&q={texts}"
     proxies = read_proxy()
-    r = requests.get(url, proxies=proxies)
+    r = requests.get(url, proxies=proxies, timeout=30)
     while r.status_code == 429:
         logger.warning(f"HTTP {r.status_code}: {r.reason}: Google翻译请求超限，将等待{_google_trans_wait}秒后重试")
         time.sleep(_google_trans_wait)
-        r = requests.get(url, proxies=proxies)
+        r = requests.get(url, proxies=proxies, timeout=30)
         if r.status_code == 429:
             _google_trans_wait += random.randint(60, 90)
     if r.status_code == 200:
@@ -411,7 +424,7 @@ def claude_translate(texts, api_key, to="zh_CN"):
     api_url = "https://api.anthropic.com/v1/messages"
     headers = {
         "x-api-key": api_key,
-        "context-type": "application/json",
+        "content-type": "application/json",
         "anthropic-version": "2023-06-01",
     }
     data = {
@@ -420,7 +433,7 @@ def claude_translate(texts, api_key, to="zh_CN"):
         "max_tokens": 1024,
         "messages": [{"role": "user", "content": texts}],
     }
-    r = requests.post(api_url, headers=headers, json=data)
+    r = requests.post(api_url, headers=headers, json=data, timeout=30)
     if r.status_code == 200:
         result = r.json().get("content", [{}])[0].get("text", "").strip()
     else:
@@ -478,7 +491,7 @@ def openai_translate(texts, url: Url, api_key: str, model: str, to="zh_CN"):
          "temperature": 0,
          "max_tokens": 1024,
     }
-    r = requests.post(api_url, headers=headers, json=data)
+    r = requests.post(api_url, headers=headers, json=data, timeout=30)
     if r.status_code == 200:
         if 'error' in r.json():
             result = {

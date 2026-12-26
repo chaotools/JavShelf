@@ -34,6 +34,7 @@ def _filter_only_ids(movies: List[Movie]) -> List[Movie]:
 
 def scan_movies_in_place(root: str) -> List[Movie]:
     """原地重刮模式：逐目录识别全部影片，不跳过同番号多版本或同目录多文件"""
+    failed_items.clear()
     ignore_folder_name_pattern = re.compile('|'.join(Cfg().scanner.ignored_folder_name_pattern))
     movies: List[Movie] = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -72,6 +73,7 @@ def scan_movies_in_place(root: str) -> List[Movie]:
 
 def scan_movies(root: str) -> List[Movie]:
     """获取文件夹内的所有影片的列表（自动探测同一文件夹内的分片）"""
+    failed_items.clear()
     if not Cfg().summarizer.move_files:
         return _filter_only_ids(scan_movies_in_place(root))
     # 由于实现的限制: 
@@ -88,7 +90,12 @@ def scan_movies(root: str) -> List[Movie]:
                 dirnames.remove(name)
             # 移除有nfo的文件夹
             if Cfg().scanner.skip_nfo_dir:
-                if any(file.lower().endswith(".nfo") for file in os.listdir(os.path.join(dirpath, name)) if isinstance(file, str)):
+                try:
+                    entries = os.listdir(os.path.join(dirpath, name))
+                except OSError as e:
+                    logger.debug(f"无法读取文件夹内容: '{os.path.join(dirpath, name)}': {e}")
+                    entries = []
+                if any(file.lower().endswith(".nfo") for file in entries if isinstance(file, str)):
                     print(f"skip file {name}")
                     dirnames.remove(name)
 
@@ -97,7 +104,11 @@ def scan_movies(root: str) -> List[Movie]:
             if ext in Cfg().scanner.filename_extensions:
                 fullpath = os.path.join(dirpath, file)
                 # 忽略小于指定大小的文件
-                filesize = os.path.getsize(fullpath)
+                try:
+                    filesize = os.path.getsize(fullpath)
+                except OSError as e:
+                    logger.debug(f"无法获取文件大小: '{fullpath}': {e}")
+                    continue
                 if filesize < Cfg().scanner.minimum_size:
                     small_videos.setdefault(file, []).append(fullpath)
                     continue
