@@ -47,7 +47,7 @@ if _REPO_ROOT not in sys.path:
 # 顶层导入会让本工具的 --help 被 JavSP 的参数解析器抢先处理。
 BENCH_VERSION = 1
 MOCK_SITE = 'javbus'
-SCENARIO_NAMES = ('small_batch', 'fault_injection', 'strategy_compare', 'cache_rounds')
+SCENARIO_NAMES = ('small_batch', 'fault_injection', 'strategy_compare', 'cache_rounds', 'library_drill')
 
 # 分段耗时由 A02 的结构化事件补齐，当前全部留空
 STAGES = ('scan', 'crawl', 'summary', 'translate', 'download', 'process', 'commit', 'finish')
@@ -707,16 +707,333 @@ def build_variants(scenarios=None, workers=None, include_hardlink=True):
     return variants
 
 
+
+def _drill_jpeg_bytes(color=None, size=(160, 120)):
+    buf = io.BytesIO()
+    Image.new('RGB', size, color or (40, 110, 180)).save(buf, format='JPEG')
+    return buf.getvalue()
+
+
+def run_library_drill(out_dir=None):
+    """B08 样本库迁移与故障演练：使用临时脱敏库走完导入/体检/预览/中断/恢复/撤销。"""
+    started = time.perf_counter()
+    steps = []
+
+    def step(name, ok, detail=None):
+        steps.append({'name': name, 'ok': bool(ok), 'detail': detail or {}})
+        return ok
+
+    out_path = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix='javsp_drill_out_'))
+    out_path.mkdir(parents=True, exist_ok=True)
+    sandbox = Path(tempfile.mkdtemp(prefix='javsp_library_drill_'))
+    db = None
+    saved_cfg = []
+    saved_disk_usage = None
+    try:
+        from javsp.config import Cfg, Duration
+        from javsp.core import plan as plan_mod
+        from javsp.core import recovery
+        from javsp.core.transaction import SimulatedInterruption
+        from javsp.library import health as health_mod
+        from javsp.library import index as index_mod
+        from javsp.library import repair as repair_mod
+        from javsp.storage import db as storage_db
+        from javsp.storage import jobs as jobs_mod
+
+        lib = sandbox / '样本库'
+        organized = lib / '#整理完成'
+        actor_dir = organized / '演员甲'
+        v1 = actor_dir / '[ABC-123] 旧标题'
+        v1.mkdir(parents=True)
+        v2 = organized / '演员乙' / '[ABC-123] 第二版'
+        v2.mkdir(parents=True)
+
+        metadata1 = {
+            'dvdid': 'ABC-123', 'title': '中文标题', 'ori_title': '日本語タイトル',
+            'actress': ['演员甲'], 'plot': '中文简介', 'score': '8.5', 'genre': ['剧情'],
+            'genre_norm': ['剧情'],
+            'preview_pics': ['https://bench.invalid/pic/0.jpg', 'https://bench.invalid/pic/1.jpg'],
+            'sources': {'jav321': {'actress_pics': {'演员甲': 'https://pics.dmm.co.jp/drill.jpg'}}},
+            'actress_pics': {'演员甲': 'https://www.javbus.com/drill.jpg'},
+        }
+        metadata2 = {
+            'dvdid': 'ABC-123', 'title': '第二版', 'actress': ['演员乙'], 'plot': '第二版简介',
+            'score': '7.5', 'genre': ['剧情'], 'preview_pics': [],
+        }
+        nfo1 = ('<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+                '<movie><title>ABC-123 中文标题</title><plot>中文简介</plot>'
+                '<rating>8.5</rating><actor><name>演员甲</name>'
+                '<thumb>https://www.javbus.com/drill.jpg</thumb></actor>'
+                '<custom>keep-me</custom></movie>')
+        nfo2 = ('<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+                '<movie><title>ABC-123 第二版</title><plot>第二版简介</plot></movie>')
+        (v1 / 'ABC-123.mp4').write_bytes(b'drill-video-one' * 16)
+        (v2 / 'ABC-123.mp4').write_bytes(b'drill-video-two' * 16)
+        (v1 / 'movie.json').write_text(json.dumps(metadata1, ensure_ascii=False), encoding='utf-8')
+        (v2 / 'movie.json').write_text(json.dumps(metadata2, ensure_ascii=False), encoding='utf-8')
+        (v1 / 'movie.nfo').write_text(nfo1, encoding='utf-8')
+        (v2 / 'movie.nfo').write_text(nfo2, encoding='utf-8')
+        (v1 / 'poster.jpg').write_bytes(_drill_jpeg_bytes((80, 20, 40), (140, 200)))
+        (v1 / 'fanart.jpg').write_bytes(_drill_jpeg_bytes())
+        (v2 / 'poster.jpg').write_bytes(_drill_jpeg_bytes((80, 20, 40), (140, 200)))
+        (v2 / 'fanart.jpg').write_bytes(_drill_jpeg_bytes((10, 90, 30)))
+        # 未选中的用户自定义文件，必须全程保持不变
+        note1 = v1 / '手工备注.txt'
+        note2 = v2 / '手工备注.txt'
+        note1.write_text('请勿改动版本一备注', encoding='utf-8')
+        note2.write_text('请勿改动版本二备注', encoding='utf-8')
+        v1_video_sha = hashlib.sha256((v1 / 'ABC-123.mp4').read_bytes()).hexdigest()
+        note_hashes = {
+            'v1': hashlib.sha256(note1.read_bytes()).hexdigest(),
+            'v2': hashlib.sha256(note2.read_bytes()).hexdigest(),
+        }
+        v2_snapshot = _build_manifest(v2, {'.mp4'})
+
+        cfg = Cfg()
+        state_dir = sandbox / 'state'
+        settings = [
+            (cfg.scanner, 'input_directory', lib),
+            (cfg.scanner, 'manual', False),
+            (cfg.scanner, 'only_ids', []),
+            (cfg.scanner, 'minimum_size', 0),
+            (cfg.storage, 'state_dir', state_dir),
+            (cfg.storage, 'cache_enabled', False),
+            (cfg.summarizer.path, 'output_folder_pattern', '#整理完成/{actress}/[{num}] {title}'),
+            (cfg.summarizer.path, 'basename_pattern', '{num}'),
+            (cfg.summarizer.nfo, 'title_pattern', '{num} {title}'),
+            (cfg.summarizer.cover, 'add_label', False),
+            (cfg.summarizer.cover.crop, 'engine', None),
+            (cfg.summarizer.extra_fanarts, 'scrap_interval', Duration(0)),
+            (cfg.maintenance, 'min_free_mib', 0),
+            (cfg.maintenance, 'backup_retention_days', 14),
+        ]
+        for owner, name, value in settings:
+            saved_cfg.append((owner, name, vars(owner).get(name)))
+            vars(owner)[name] = value
+        saved_cfg.append((cfg.translator, 'engine', vars(cfg.translator).get('engine')))
+        vars(cfg.translator)['engine'] = None
+
+        # 1. 导入旧版媒体库
+        db = storage_db.prepare_library_database(state_dir=state_dir)
+        first = index_mod.sync_library_index(db, lib, cfg=cfg)
+        items = index_mod.list_items(db)
+        step('import_old_library', first['available'] and len(items) == 2 and
+             first['works'] == 1, {'items': len(items), 'works': first['works']})
+        item1 = next(i for i in items if '旧标题' in (i.get('dir_path') or ''))
+        item2 = next(i for i in items if '第二版' in (i.get('dir_path') or ''))
+
+        # 2. 人工改名（模拟用户在计划外改目录名）
+        manual_dir = actor_dir / '[ABC-123] 手工名'
+        os.rename(v1, manual_dir)
+        v1 = manual_dir
+        index_mod.sync_library_index(db, lib, cfg=cfg)
+        items = index_mod.list_items(db)
+        item1 = next(i for i in items if '手工名' in (i.get('dir_path') or ''))
+
+        # 3. 只读体检
+        media_before_health = _sha_media_tree(lib)
+        health_report = health_mod.check_library(lib, db=db, cfg=cfg, mode='deep')
+        step('readonly_health', health_report['available'] and
+             health_report['read_only'] and _sha_media_tree(lib) == media_before_health and
+             'naming_deviation' in health_report['summary']['by_code'],
+             {'issues': health_report['summary']['issues'],
+              'by_code': health_report['summary']['by_code']})
+
+        # 4. 生成预览计划（仅条目一：补图/头像/改名）
+        media_before_plan = _sha_media_tree(lib)
+        plan = repair_mod.create_plan(
+            db, lib, cfg, selected=['fanart', 'thumbs', 'rename'],
+            item_filters=[item1['item_id']])
+        step('preview_no_media_write',
+             bool(plan['actions']) and _sha_media_tree(lib) == media_before_plan,
+             {'actions': [a['type'] for a in plan['actions']],
+              'conflicts': len(plan.get('conflicts') or [])})
+
+        # 5. 临时断盘：挂载不可用时不丢索引
+        offline = sandbox / 'offline-library'
+        os.rename(lib, offline)
+        offline_result = index_mod.sync_library_index(db, lib, cfg=cfg)
+        kept = len(index_mod.list_items(db))
+        os.rename(offline, lib)
+        step('mount_disconnect_preserves_index',
+             offline_result.get('available') is False and kept == 2,
+             {'available': offline_result.get('available'), 'items_kept': kept})
+        index_mod.sync_library_index(db, lib, cfg=cfg)
+
+        # 6. 低磁盘空间：写入前停止且不改媒体
+        media_before_low_disk = _sha_media_tree(lib)
+        saved_disk_usage = shutil.disk_usage
+        shutil.disk_usage = lambda _p: SimpleNamespace(total=1024, used=1024, free=0)
+        try:
+            low_result = repair_mod.apply_plan(db, plan, cfg,
+                                               downloader=_drill_downloader())
+        finally:
+            shutil.disk_usage = saved_disk_usage
+            saved_disk_usage = None
+        step('low_disk_blocked_before_write',
+             low_result.get('ok') is False and
+             any(e.get('error_type') == 'InsufficientSpaceError'
+                 for e in low_result.get('errors') or []) and
+             _sha_media_tree(lib) == media_before_low_disk,
+             {'status': low_result.get('status')})
+
+        # 7. 意外强退（文件发布后、数据库确认前中断）并恢复
+        download_calls = []
+
+        def abort_after_publish(name, context):
+            return name == 'after_publish'
+
+        interrupted = False
+        try:
+            repair_mod.apply_plan(db, plan, cfg, failpoint=abort_after_publish,
+                                  downloader=_drill_downloader(download_calls))
+        except SimulatedInterruption:
+            interrupted = True
+        crash_nfo = lib / '#整理完成' / '演员甲' / '[ABC-123] 手工名' / 'movie.nfo'
+        nfo_after_crash = (crash_nfo.stat().st_mtime_ns, crash_nfo.read_bytes()) \
+            if crash_nfo.is_file() else None
+        view = recovery.reconcile_library(db, root=lib, cfg=cfg)
+        resume_result = recovery.resume_plan(
+            db, cfg, plan['plan_id'], root=lib, downloader=_drill_downloader(download_calls))
+        canonical = lib / '#整理完成' / '演员甲' / '[ABC-123] 中文标题'
+        resumed_nfo = canonical / 'movie.nfo'
+        adopted_no_rewrite = False
+        if nfo_after_crash and resumed_nfo.is_file():
+            # 中断时 NFO 已发布，恢复后不应再次重写
+            adopted_no_rewrite = (resumed_nfo.stat().st_mtime_ns,
+                                  resumed_nfo.read_bytes()) == nfo_after_crash
+        step('abrupt_exit_and_resume',
+             interrupted and resume_result.get('ok') and
+             resume_result.get('status') == 'applied' and canonical.is_dir() and
+             (canonical / 'extrafanart' / '0.jpg').is_file() and
+             len(view.get('needs_review') or []) == 0 and adopted_no_rewrite,
+             {'interrupted': interrupted, 'resume_status': resume_result.get('status'),
+              'resumed_actions': resume_result.get('actions_committed'),
+              'nfo_not_rewritten': adopted_no_rewrite,
+              'completed_before_resume': len(view.get('completed') or []),
+              'unexecuted_before_resume': len(view.get('unexecuted') or [])})
+
+        # 8. 核对未选文件/视频内容/其他版本
+        # 8.1 撤销
+        preview = recovery.preview_undo(db, plan['plan_id'])
+        undo_result = recovery.undo_plan(db, plan['plan_id'], cfg, root=lib)
+        restored_manual = lib / '#整理完成' / '演员甲' / '[ABC-123] 手工名'
+        step('undo_restores_previous_state',
+             preview.get('undoable') is True and undo_result.get('ok') and
+             undo_result.get('status') == 'applied' and restored_manual.is_dir() and
+             not canonical.exists() and
+             not (restored_manual / 'extrafanart' / '0.jpg').exists(),
+             {'undo_status': undo_result.get('status'),
+              'preview_changes': len(preview.get('changes') or [])})
+
+        # 8.2 逐个核对视频内容、未选文件与历史记录
+        restored_video = restored_manual / 'ABC-123.mp4'
+        restored_video_sha = hashlib.sha256(restored_video.read_bytes()).hexdigest()
+        note1_now = hashlib.sha256((restored_manual / '手工备注.txt').read_bytes()).hexdigest()
+        note2_now = hashlib.sha256((v2 / '手工备注.txt').read_bytes()).hexdigest()
+        v2_now = _build_manifest(v2, {'.mp4'})
+        nfo_text = (restored_manual / 'movie.nfo').read_text(encoding='utf-8')
+        history = jobs_mod.get_history(db)
+        undo_plans = [p for p in history['plans'] if p['kind'] == 'undo']
+        step('unselected_files_and_history_verified',
+             restored_video_sha == v1_video_sha and
+             note1_now == note_hashes['v1'] and note2_now == note_hashes['v2'] and
+             v2_now == v2_snapshot and '<custom>keep-me</custom>' in nfo_text and
+             any(r['kind'] in ('apply', 'resume') for r in history['runs']) and
+             bool(undo_plans),
+             {'video_unchanged': restored_video_sha == v1_video_sha,
+              'v1_note_unchanged': note1_now == note_hashes['v1'],
+              'v2_note_unchanged': note2_now == note_hashes['v2'],
+              'other_version_unchanged': v2_now == v2_snapshot,
+              'history_runs': len(history['runs']),
+              'history_plans': len(history['plans']),
+              'history_actions': len(history['actions'])})
+
+        manifest = _build_manifest(restored_manual, {'.mp4'})
+        record = {
+            'run_id': 'library_drill_r1',
+            'scenario': 'library_drill',
+            'repeat': 1,
+            'duration_ms': round((time.perf_counter() - started) * 1000.0, 3),
+            'config': {'workers': 1, 'hard_link': False},
+            'requests': {'total': len(download_calls), 'crawler': {},
+                         'download': len(download_calls), 'translation': 0},
+            'failures': [s for s in steps if not s['ok']],
+            'artifacts': {
+                'movies_expected': 2,
+                'movies_completed': 2 if all(s['ok'] for s in steps) else 0,
+                'manifest_sha256': _canonical_json_sha256(manifest),
+                'checks': {s['name']: s['ok'] for s in steps},
+            },
+            'steps': steps,
+            'ok': all(s['ok'] for s in steps),
+            'report_file': str(out_path / 'library_drill_report.json'),
+        }
+        (out_path / 'library_drill_report.json').write_text(
+            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
+            encoding='utf-8')
+        return record
+    except Exception as e:
+        record = {
+            'run_id': 'library_drill_r1',
+            'scenario': 'library_drill',
+            'repeat': 1,
+            'duration_ms': round((time.perf_counter() - started) * 1000.0, 3),
+            'config': {'workers': 1, 'hard_link': False},
+            'requests': {'total': 0, 'crawler': {}, 'download': 0, 'translation': 0},
+            'failures': [{'name': 'library_drill', 'ok': False,
+                          'detail': {'error': f'{type(e).__name__}: {e}'}}],
+            'artifacts': {'movies_expected': 2, 'movies_completed': 0,
+                          'manifest_sha256': '', 'checks': {}},
+            'steps': steps,
+            'ok': False,
+            'error': f'{type(e).__name__}: {e}',
+        }
+        return record
+    finally:
+        if saved_disk_usage is not None:
+            shutil.disk_usage = saved_disk_usage
+        for owner, name, old in reversed(saved_cfg):
+            vars(owner)[name] = old
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def _sha_media_tree(root):
+    root = Path(root)
+    result = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_file():
+            result[path.relative_to(root).as_posix()] = hashlib.sha256(
+                path.read_bytes()).hexdigest()
+    return result
+
+
+def _drill_downloader(calls=None):
+    def download_fn(url, dest):
+        if calls is not None:
+            calls.append(url)
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        Path(dest).write_bytes(_drill_jpeg_bytes((30, 120, 60), (120, 90)))
+        return {'total': Path(dest).stat().st_size, 'elapsed': 0.0, 'rate': 0.0}
+    return download_fn
+
 def render_summary(records):
+    normal_records = [r for r in records if r.get('scenario') != 'library_drill']
+    drill_records = [r for r in records if r.get('scenario') == 'library_drill']
     lines = [
         '# JavSP 离线基准汇总',
         '',
-        f'记录数: {len(records)}（bench v{BENCH_VERSION}，模拟站点与下载，零网络延迟）',
+        f'记录数: {len(normal_records)}（bench v{BENCH_VERSION}，模拟站点与下载，零网络延迟）',
         '',
         '| 场景 | workers | hard_link | 轮次 | 耗时(ms) | 站点请求 | 下载请求 | 翻译请求 | 完成/期望 | 失败 | 清单摘要 |',
         '| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |',
     ]
-    for record in records:
+    for record in normal_records:
         requests_info = record['requests']
         artifacts = record['artifacts']
         lines.append(
@@ -728,7 +1045,7 @@ def render_summary(records):
             f"| {len(record['failures'])} | `{artifacts['manifest_sha256'][:12]}` |"
         )
     groups = {}
-    for record in records:
+    for record in normal_records:
         key = (record['scenario'], record['config']['workers'], record['config']['hard_link'])
         groups.setdefault(key, []).append(record['duration_ms'])
     lines += [
@@ -743,7 +1060,7 @@ def render_summary(records):
             f"| {scenario} | {worker_count} | {'是' if hard_link else '否'} "
             f"| {len(durations)} | {statistics.median(durations):.3f} |"
         )
-    site_records = [record for record in records if record.get('site_summary')]
+    site_records = [record for record in normal_records if record.get('site_summary')]
     if site_records:
         lines += [
             '',
@@ -761,10 +1078,31 @@ def render_summary(records):
                     f"| {info['field_contribution']} | {info['supplements']} "
                     f"| {info['cache_hits']}/{info['cache_misses']} |"
                 )
+    if drill_records:
+        lines += [
+            '',
+            '## 样本库迁移与故障演练（library_drill）',
+            '',
+            '| 检查项 | 结果 | 详情 |',
+            '| --- | --- | --- |',
+        ]
+        for record in drill_records:
+            for step_info in record.get('steps') or []:
+                lines.append(
+                    f"| {step_info.get('name')} | {'通过' if step_info.get('ok') else '失败'} "
+                    f"| `{json.dumps(step_info.get('detail') or {}, ensure_ascii=False)}` |")
+            lines.append(
+                f"| 总体 | {'通过' if record.get('ok') else '失败'} "
+                f"| 耗时 {record.get('duration_ms', 0):.1f} ms |")
     return '\n'.join(lines)
 
 
 def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None, include_hardlink=True):
+    drill_requested = bool(scenarios and 'library_drill' in scenarios)
+    if drill_requested:
+        scenarios = [s for s in scenarios if s != 'library_drill'] or None
+        if scenarios is None and not drill_requested:
+            pass
     if scenarios and 'all' in scenarios:
         scenarios = None
     unknown = sorted(set(scenarios or ()) - set(SCENARIO_NAMES))
@@ -772,7 +1110,10 @@ def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None
         raise ValueError(f'未知场景: {", ".join(unknown)}')
     repeat = max(1, int(repeat))
     warmup = max(0, int(warmup))
-    variants = build_variants(scenarios, workers=workers, include_hardlink=include_hardlink)
+    if drill_requested and scenarios is None:
+        variants = []
+    else:
+        variants = build_variants(scenarios, workers=workers, include_hardlink=include_hardlink)
     versions = _collect_versions()
     out_path = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix='javsp_bench_out_'))
     manifests_dir = out_path / 'manifests'
@@ -806,6 +1147,8 @@ def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None
     finally:
         for path in temp_cache_dirs:
             shutil.rmtree(path, ignore_errors=True)
+    if drill_requested:
+        records.append(run_library_drill(out_path))
 
     record_file = out_path / 'records.jsonl'
     with open(record_file, 'w', encoding='utf-8') as f:

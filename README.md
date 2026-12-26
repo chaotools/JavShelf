@@ -64,6 +64,19 @@
 
 回切：将 `crawler.strategy` 改回 `full` 并设 `storage.cache_enabled: false`；缓存库损坏或要清理时可直接删除状态目录下的 `cache.db`，不会影响媒体文件和现有 `movie.json`/`movie.nfo`。
 
+## 按需维护与中断恢复（阶段 B）
+
+阶段 B 提供只读体检、预览计划、按需增量修复、任务历史、断点续作与有限撤销；不传 `--action` 时旧 CLI/GUI 整理流程保持不变。详细说明见 [恢复与迁移说明](./docs/recovery.md) 与 [阶段 B 发布说明](./docs/releases/phase-b.md)。
+
+- 只读体检（不联网，媒体目录只读也可用）：`python -m javsp -c config.yml --action health --json`
+- 预览计划（不写媒体目录）：`python -m javsp -c config.yml --action plan --only fanart,thumbs,rename --json`（`--only` 还支持 `fields:title,plot`、`retranslate:title`、`poster`、`nfo`、`rename` 等）
+- 应用计划（执行前重新校验，手改 NFO/替换源视频会拒绝旧计划）：`python -m javsp -c config.yml --action apply --plan-id <ID> --json`
+- 查看历史：`python -m javsp -c config.yml --action history --json`
+- 断点续作：`python -m javsp -c config.yml --action resume --plan-id <ID> --json`
+- 撤销预览/安全撤销：`python -m javsp -c config.yml --action undo-plan --plan-id <ID> --dry-run --json`，确认后去掉 `--dry-run`
+- GUI 新增“体检/预览维护/应用计划/取消预览/历史/恢复/撤销预览/确认撤销”按钮；原“仅补缺失剧照”“仅更新演员头像链接”已映射到同一维护动作。
+- 配置新增 `maintenance.backup_retention_days`（备份保留天数，默认 14，过期后明确不可撤销）与 `maintenance.min_free_mib`（写入前最小可用空间，默认 256 MiB）。
+
 如果使用的时候遇到问题也欢迎给我反馈😊
 
 ## 问题反馈

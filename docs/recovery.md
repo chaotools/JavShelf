@@ -1,0 +1,85 @@
+# 样本库迁移、备份、恢复与回切说明（阶段 B）
+
+本说明对应阶段 B（B01–B08）：媒体索引、只读体检、预览计划、提交意图、增量修复、断点续作与安全撤销。所有演练均在临时目录/脱敏副本内进行，不读取真实媒体目录、不访问网络。
+
+## 1. 数据与目录约定
+
+| 路径 | 内容 | 是否可重建 |
+| --- | --- | --- |
+| `<状态目录>/library.db` | 媒体索引（works/items/parts）、预览计划、字段保护状态、任务历史、动作、事件、文件变更 | 索引可由媒体目录重建；历史与撤销所需的变更记录**不可**从媒体目录恢复 |
+| `<状态目录>/cache.db` | 站点结果、译文、图片缓存 | 可删除重建 |
+| `<状态目录>/backups/plans/<plan_id>/<action_id>/` | 覆盖/删除前的前置副本（仅修改已有文件或删除时生成） | 过期前用于撤销；不能单独重建 |
+| `<状态目录>/staging/<plan_id>/<action_id>/` | 发布前暂存并校验的文件 | 可清理；未决事务期间保留 |
+| `docs/releases/phase-b.md` | B 阶段发布与演练报告 | 文档 |
+
+状态目录由 `storage.state_dir` 指定；留空时使用平台默认目录（Windows 为 `%LOCALAPPDATA%/JavSP`，Linux 为 `$XDG_DATA_HOME/JavSP` 或 `~/.local/share/JavSP`，容器为 `/state`）。多个客户端/机器不要直接共享可写 SQLite。
+
+## 2. 备份与保留期限
+
+- 每次修改或删除已有文件前，先复制到 `backups/plans/<plan_id>/<action_id>/`，记录备份路径、SHA-256、创建时间与到期时间；备份完成并记录提交意图后才触碰正式目标。
+- 保留期限由 `maintenance.backup_retention_days` 控制，默认 14 天。到期后撤销预览会返回 `backup_expired` 并明确拒绝撤销（`0` 表示立即到期，仅供演练/测试）。
+- 新建文件（如补剧照）不需要前置备份；撤销时仅当目标内容与身份仍与发布记录一致才删除，不覆盖外部替换后的文件。
+- 低磁盘保护：`maintenance.min_free_mib`（默认 256 MiB）为写入前要求保留的最小可用空间；空间不足时在写意图/写媒体之前停止，媒体目录不变。
+- 恢复前不要在未核对的情况下删除 `backups/` 或 `staging/`；核对完成并通过撤销/恢复后，可按保留期限人工清理过期计划目录。
+
+## 3. 标准迁移步骤（先复制样本库）
+
+1. 停止旧版 JavSP / GUI 任务，备份 `config.yml` 与状态目录；准备一份脱敏媒体库副本。
+2. 运行只读体检（不联网、即使媒体目录只读也可运行）：
+   ```powershell
+   python -m javsp -c config.yml --action health --json
+   ```
+   检查问题编码（缺件、损坏、编号不一致、未翻译、分片、头像、孤立文件、空目录、命名偏差）。
+3. 生成预览计划（不写媒体目录）：
+   ```powershell
+   python -m javsp -c config.yml --action plan --only fanart,thumbs,rename --json
+   ```
+   - `--only` 可用动作/字段：`fanart`、`thumbs`、`fields:title,plot`、`retranslate:title`、`score`、`genre`、`nfo`、`rename`、`poster`、`recrop`、`cover`。
+   - `--item-id <item_id>` 或库内番号可限定条目；`--allow-protected` 可覆盖首次接管时受保护的非空值（人工锁定值仍保留）。
+   - 预览会显示路径变化、字段差异、风险、预计请求数和耗时范围；确认后记录 `plan_id`。
+4. 应用计划（执行前重新校验配置与文件快照；NFO 被手改或源视频被替换会标记 `stale` 并拒绝套用）：
+   ```powershell
+   python -m javsp -c config.yml --action apply --plan-id <plan_id> --json
+   ```
+5. 查看历史与恢复状态：
+   ```powershell
+   python -m javsp -c config.yml --action history --json
+   ```
+6. 中断/失败后续作（只补未完成动作；已完成的翻译通过动作检查点复用，不重新调用模型）：
+   ```powershell
+   python -m javsp -c config.yml --action resume --plan-id <plan_id> --json
+   ```
+7. 撤销预览与安全撤销：
+   ```powershell
+   python -m javsp -c config.yml --action undo-plan --plan-id <plan_id> --dry-run --json
+   python -m javsp -c config.yml --action undo-plan --plan-id <plan_id> --json
+   ```
+   目标被外部替换、原位置被占用或备份过期时返回 `blocked` 且不改动任何文件；撤销本身生成新的 `undo` 计划、运行、动作与文件变更记录。
+
+## 4. 故障与中断处理矩阵
+
+| 场景 | 程序行为 | 用户处理 |
+| --- | --- | --- |
+| 挂载/磁盘暂时离线 | 索引同步/体检返回 `library_unavailable`，**不清空**已有 works/items/parts 记录 | 恢复挂载后重新体检或生成计划 |
+| 写意图前崩溃 | 仅可能有状态目录暂存/备份，媒体目录未变；重启列为未执行/可续作 | 运行 `--action resume` |
+| 每次文件发布后、数据库确认前崩溃 | 根据期望内容摘要与文件身份核对；目标一致则补记完成，不重复写入；部分完成只补剩余项 | 运行 `--action resume`；不一致项会进入人工核对 |
+| 目标被外部替换 | 计划执行前校验为 `stale` 拒绝；中断后核对不一致标为 `needs_review`；撤销预览冲突 `target_replaced` | 保留现场，人工核对后重新生成计划 |
+| 备份过期/丢失 | 撤销预览冲突 `backup_expired`/`backup_missing`，明确不可撤销 | 不做自动恢复；人工从其他备份恢复 |
+| 日志/数据库写失败 | 写意图日志失败时在触碰正式目标前安全停止 | 修复状态目录权限/空间后重试 |
+| 手动改名 | 索引按物理身份沿用原 `item_id`，新路径更新；体检报 `naming_deviation` | 用 `rename` 动作按模板预览后统一改名 |
+| 低磁盘空间 | 写入前返回 `InsufficientSpaceError`，媒体不变 | 清理空间后重新应用计划或续作 |
+| 同号多版本（重复编号） | 每个版本独立 `item_id`；计划/恢复只针对选定版本；旧失败列表同号多版本不唯一时标为 `ambiguous` 不误重试 | 用 `--item-id` 指定版本 |
+
+## 5. 回切步骤
+
+1. 关闭新维护入口（不再执行 `--action apply/resume/undo-plan`），保留 `library.db`、`backups/` 与 `staging/`，不要删除未决事务。
+2. 运行 `--action history --json` 核对 `needs_review` 与未决提交；对已确认没有悬挂操作的目录才交回旧版 JavSP 处理。
+3. 旧版 CLI/GUI 仍按原 `config.yml` 运行；若需完全回滚代码，可切回阶段 A 提交。阶段 B 未改变 `movie.json` 核心字段与 NFO 输出格式（增量修改会保留未知 XML 节点）。
+4. 媒体目录可使用应用前备份或 `--action undo-plan` 恢复；SQLite 快照不能单独撤销已完成的磁盘移动。
+
+## 6. 本轮样本库演练记录
+
+- 演练命令：`python tools/bench.py --scenario library_drill --repeat 1 --warmup 0 --out <out>`
+- 报告：`<out>/library_drill_report.json`、`<out>/summary.md` 的“样本库迁移与故障演练”表。
+- 覆盖：中文路径、同号双版本、手动改名、只读体检、预览不写盘、临时断盘不清空索引、低磁盘空间阻止写入、发布后/确认前意外强退与恢复不重写已发布文件、撤销恢复、未选文件/视频内容/其他版本不变、历史记录留存。
+- 最近一次演练记录见 [阶段 B 发布说明](./releases/phase-b.md)。
