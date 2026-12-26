@@ -202,3 +202,12 @@ other:
   # 以下两项已弃用（自动更新检查已移除），保留仅为兼容旧配置文件
   check_update: true
   auto_update: false
+
+################################
+storage:
+  # 状态与缓存数据库所在目录（null 表示使用系统用户数据目录：Windows 为 %LOCALAPPDATA%/JavSP）
+  state_dir: null
+  # 是否启用本地缓存（A 阶段默认关闭）
+  cache_enabled: false
+  # 缓存容量上限（MiB）
+  cache_max_mib: 2048

@@ -9,6 +9,11 @@ from pathlib import Path
 
 from javsp.lib import resource_path
 
+class Storage(BaseConfig):
+    state_dir: Path | None = None
+    cache_enabled: bool = False
+    cache_max_mib: NonNegativeInt = 2048
+
 class Scanner(BaseConfig):
     ignored_id_pattern: List[str]
     input_directory: Path | None = None
@@ -245,4 +250,5 @@ class Cfg(BaseConfig):
     summarizer: Summarizer
     translator: Translator
     other: Other
+    storage: Storage = Field(default_factory=Storage)
     CONFIG_SOURCES=get_config_source()

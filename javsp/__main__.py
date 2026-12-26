@@ -147,6 +147,7 @@ def setup_logging():
 
 from javsp.lib import resource_path
 from javsp.core import events as event_mod
+from javsp.storage import db as storage_db
 from javsp.nfo import write_nfo, write_movie_json, _atomic_write_text
 from javsp.file import *
 from javsp.func import *
@@ -1596,8 +1597,11 @@ def entry():
     # 事件文件路径按启动目录解析（与 JavSP.log 一致），必须在 chdir(root) 之前创建
     session = event_mod.new_event_log()
     previous_log = event_mod.activate_log(session)
+    cache_db = None
     try:
         session.start_run()
+        # 缓存库不可用时返回 None，正常整理流程绕过缓存继续
+        cache_db = storage_db.prepare_cache_database(Cfg().storage)
         os.chdir(root)
 
         print(f'扫描影片文件...')
@@ -1625,6 +1629,8 @@ def entry():
     finally:
         session.close()
         event_mod.deactivate_log(previous_log)
+        if cache_db is not None:
+            cache_db.close()
 
 if __name__ == "__main__":
     entry()
