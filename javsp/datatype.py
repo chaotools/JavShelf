@@ -4,6 +4,7 @@ import csv
 import json
 import shutil
 import logging
+import tempfile
 from functools import cached_property
 
 from javsp.config import Cfg
@@ -14,21 +15,96 @@ logger = logging.getLogger(__name__)
 filemove_logger = logging.getLogger('filemove')
 
 
+def _copy_then_publish_no_overwrite(src: str, dst: str):
+    """复制到目标卷的临时文件，校验后以拒绝覆盖的方式发布到目标路径"""
+    dst_dir = os.path.dirname(os.path.abspath(dst)) or '.'
+    os.makedirs(dst_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.javsp_move_', dir=dst_dir)
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp_path)
+        if os.path.getsize(tmp_path) != os.path.getsize(src):
+            raise OSError(f'复制校验失败: {src} -> {dst}')
+        try:
+            os.link(tmp_path, dst)
+        except FileExistsError:
+            raise
+        except OSError:
+            if os.name == 'nt':
+                # Windows 下 os.rename 在目标已存在时会失败
+                os.rename(tmp_path, dst)
+            else:
+                # POSIX 兜底：独占创建目标
+                out_fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    with os.fdopen(out_fd, 'wb') as out_fp, open(tmp_path, 'rb') as in_fp:
+                        shutil.copyfileobj(in_fp, out_fp)
+                except BaseException:
+                    try:
+                        os.remove(dst)
+                    except OSError:
+                        pass
+                    raise
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def move_file_no_overwrite(src: str, dst: str):
+    """移动文件且绝不覆盖已存在的目标；跨卷先复制到目标卷临时文件再拒绝覆盖发布"""
+    dst_dir = os.path.dirname(os.path.abspath(dst)) or '.'
+    os.makedirs(dst_dir, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+    except OSError:
+        if os.name == 'nt':
+            try:
+                os.rename(src, dst)
+                return
+            except FileExistsError:
+                raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+            except OSError:
+                pass
+        _copy_then_publish_no_overwrite(src, dst)
+        os.remove(src)
+        return
+    try:
+        os.remove(src)
+    except OSError:
+        # 目标已创建但源无法删除：撤掉本次创建的链接后按失败上报
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        raise
+
+
 def rollback_moved_files(moved, use_hardlink: bool):
-    """回滚(源路径, 已移动目标路径)列表；源路径被新文件占用时保留两份内容，返回冲突说明"""
+    """回滚(源路径, 已移动目标路径)列表；目标被替换或源路径被占用时保留现场并返回冲突说明"""
     conflicts = []
     for src, dst in reversed(list(moved)):
         if not os.path.exists(dst):
             continue
         try:
             if use_hardlink:
+                try:
+                    same = os.path.exists(src) and os.path.samefile(src, dst)
+                except OSError:
+                    same = False
+                if not same:
+                    conflicts.append(f'文件保留在 "{dst}"（已不是源 "{src}" 的同一文件）')
+                    continue
                 os.remove(dst)
             else:
                 if os.path.exists(src):
                     conflicts.append(f'文件保留在 "{dst}"（源路径 "{src}" 已出现同名文件）')
                     continue
-                os.makedirs(os.path.dirname(os.path.abspath(src)), exist_ok=True)
-                shutil.move(dst, src)
+                move_file_no_overwrite(dst, src)
         except Exception as e:
             conflicts.append(f'文件保留在 "{dst}"（恢复到 "{src}" 失败: {e}）')
     return conflicts
@@ -217,13 +293,16 @@ class Movie:
         def move_file(src:str, dst:str):
             """移动（重命名）文件并记录信息到日志"""
             abs_dst = os.path.abspath(dst)
-            # shutil.move might overwrite dst file
+            # 目标已存在时绝不允许覆盖（硬链接和移动都使用拒绝覆盖的原子操作）
             if os.path.exists(abs_dst):
                 raise FileExistsError(f'File exists: {abs_dst}')
             if (use_hardlink):
-                os.link(src, abs_dst)
+                try:
+                    os.link(src, abs_dst)
+                except FileExistsError:
+                    raise FileExistsError(f'File exists: {abs_dst}')
             else:
-                shutil.move(src, abs_dst)
+                move_file_no_overwrite(src, abs_dst)
             src_rel = os.path.relpath(src)
             dst_name = os.path.basename(dst)
             logger.info(f"重命名文件: '{src_rel}' -> '...{os.sep}{dst_name}'")

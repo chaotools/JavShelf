@@ -572,8 +572,37 @@ class MainWindow(QMainWindow):
         if m:
             self.summary = f'成功 {m.group(1)} 部，失败 {m.group(2)} 部'
         # 只展示有用的日志行
-        if (' main ' in line or ' ERROR ' in line or ' WARNING ' in line) and 'urllib3' not in line and 'PIL.' not in line:
+        if self._should_display_log_line(line):
             self._append_log(line)
+
+    @staticmethod
+    def _should_display_log_line(line: str) -> bool:
+        """主模块日志全部展示；其他模块仅展示警告及以上，过滤常见噪声"""
+        if 'urllib3' in line or 'PIL.' in line:
+            return False
+        m = re.match(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ([^\s]+) ([A-Z]+): ?(.*)$', line)
+        if m:
+            logger_name, level = m.group(1), m.group(2)
+        else:
+            m = re.match(r'^(.*?)\b(DEBUG|INFO|WARNING|ERROR|CRITICAL): ?', line)
+            if m:
+                prefix = m.group(1).strip()
+                logger_name = prefix.split()[-1] if prefix else ''
+                level = m.group(2)
+            else:
+                logger_name, level = '', ''
+        if logger_name == 'urllib3' or logger_name.startswith('PIL'):
+            return False
+        if logger_name == 'main':
+            return True
+        if level in ('WARNING', 'ERROR', 'CRITICAL'):
+            return True
+        # 兼容旧版/测试中直接传入的非标准格式行
+        if ' main ' in line or line.startswith('main '):
+            return True
+        if re.search(r'\b(WARNING|ERROR|CRITICAL):', line):
+            return True
+        return False
 
     def _update_progress(self):
         if self.total > 0:

@@ -42,7 +42,7 @@ jobs:
         poetry install --with dev,gui
     - name: Test basic functions and regression
       run: |
-        poetry run pytest unittest/test_avid.py unittest/test_file.py unittest/test_func.py unittest/test_lib.py unittest/test_rescrape.py unittest/test_javsp_review.py unittest/test_javsp_followup.py unittest/test_javsp_commit_safety.py unittest/test_javsp_round4.py
+        poetry run pytest unittest/test_avid.py unittest/test_file.py unittest/test_func.py unittest/test_lib.py unittest/test_rescrape.py unittest/test_javsp_review.py unittest/test_javsp_followup.py unittest/test_javsp_commit_safety.py unittest/test_javsp_round4.py unittest/test_javsp_round5.py
     - name: Upload log as artifact
       uses: actions/upload-artifact@v4
       if: ${{ always() }}

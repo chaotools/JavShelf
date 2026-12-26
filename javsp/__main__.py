@@ -1,11 +1,13 @@
 import os
 import re
 import sys
+import copy
 import json
 import time
 import shutil
 import logging
 import tempfile
+from urllib.parse import urlsplit
 from PIL import Image
 from lxml import etree
 from pydantic import ValidationError
@@ -182,6 +184,17 @@ def import_crawlers():
 # 爬虫是IO密集型任务，可以通过多线程提升效率
 def parallel_crawler(movie: Movie, tqdm_bar=None):
     """使用多线程抓取不同网站的数据"""
+    def _new_attempt_info(template: MovieInfo) -> MovieInfo:
+        """按原始编号构建独立对象，避免失败尝试的残留字段影响重试"""
+        if template.cid and template.dvdid:
+            attempt = MovieInfo(template.dvdid)
+            attempt.cid = template.cid
+        elif template.cid:
+            attempt = MovieInfo(cid=template.cid)
+        else:
+            attempt = MovieInfo(template.dvdid)
+        return attempt
+
     def wrapper(parser, info: MovieInfo, retry, site=None):
         """对抓取器函数进行包装，便于更新提示信息和自动重试"""
         crawler_name = threading.current_thread().name
@@ -191,8 +204,11 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
             return
         attempts = max(1, int(retry))
         for cnt in range(attempts):
+            attempt_info = _new_attempt_info(info)
             try:
-                parser(info)
+                parser(attempt_info)
+                for key, value in vars(attempt_info).items():
+                    setattr(info, key, value)
                 movie_id = info.dvdid or info.cid
                 logger.debug(f"{crawler_name}: 抓取成功: '{movie_id}': '{info.url}'")
                 setattr(info, 'success', True)
@@ -297,7 +313,7 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
                 continue
             if value is None or value == '' or value == [] or value == {}:
                 continue
-            data[key] = value
+            data[key] = copy.deepcopy(value)
         raw_sources[name] = {'success': hasattr(info_obj, 'success'), **data}
     movie.crawler_sources = raw_sources
     all_info = {k:v for k,v in all_info.items() if hasattr(v, 'success')}
@@ -312,7 +328,7 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
     ########## 部分字段配置了专门的选取逻辑，先处理这些字段 ##########
     # genre
     if 'javdb' in all_info and all_info['javdb'].genre:
-        final_info.genre = all_info['javdb'].genre
+        final_info.genre = list(all_info['javdb'].genre)
     # javdb的剧照图床通常比其它站点更稳定，优先使用
     if 'javdb' in all_info and all_info['javdb'].preview_pics:
         final_info.preview_pics = all_info['javdb'].preview_pics
@@ -401,13 +417,22 @@ def info_summary(movie: Movie, all_info: Dict[str, MovieInfo]):
     if big_covers:
         final_info.big_cover = big_covers[0]
     ########## 部分字段放在最后进行检查 ##########
-    # 特殊的 genre
+    # 特殊的 genre：标准分类优先，合并本地识别标记并去重，不影响来源快照
     if final_info.genre is None:
         final_info.genre = []
+    else:
+        final_info.genre = list(final_info.genre)
+    if final_info.genre_norm is not None:
+        final_info.genre_norm = list(final_info.genre_norm)
+    local_genres = []
     if movie.hard_sub:
-        final_info.genre.append('内嵌字幕')
+        local_genres.append('内嵌字幕')
     if movie.uncensored:
-        final_info.genre.append('无码流出/破解')
+        local_genres.append('无码流出/破解')
+    if local_genres:
+        final_info.genre = list(dict.fromkeys(final_info.genre + local_genres))
+        if final_info.genre_norm:
+            final_info.genre_norm = list(dict.fromkeys(final_info.genre_norm + local_genres))
 
     # 女优别名固定
     if Cfg().crawler.normalize_actress_name and final_info.actress:
@@ -997,6 +1022,49 @@ def _cleanup_empty_source_dir(movie: Movie):
         pass
 
 
+def _file_identity(path):
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def _remove_own_file(path, identity):
+    """仅当目标仍是本任务创建的文件（身份一致）时才删除"""
+    if identity is None:
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if (st.st_dev, st.st_ino, st.st_ctime_ns) != identity:
+        return False
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+def _remove_published_files(entries):
+    """按发布时记录的身份清理产物，已被外部替换的文件保留现场并返回路径"""
+    kept = []
+    for entry in reversed(entries or []):
+        if isinstance(entry, tuple):
+            dst, identity = entry
+            if _remove_own_file(dst, identity):
+                continue
+            if os.path.exists(dst):
+                kept.append(dst)
+        else:
+            try:
+                os.remove(entry)
+            except OSError:
+                pass
+    return kept
+
+
 def _publish_file_no_overwrite(src, dst):
     """把完成后的临时文件发布到目标路径；目标已存在时原子失败，绝不覆盖"""
     if os.path.exists(dst):
@@ -1011,7 +1079,11 @@ def _publish_file_no_overwrite(src, dst):
             os.rename(src, dst)
             return
     else:
-        os.remove(src)
+        # 目标已创建；暂存文件清理失败只告警，避免目标残留却未登记为已发布
+        try:
+            os.remove(src)
+        except OSError as e:
+            logger.warning(f'清理暂存文件失败（目标已发布，稍后清理）: {src}: {e}')
         return
     # POSIX 兜底：独占创建目标后写入内容
     fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -1025,11 +1097,14 @@ def _publish_file_no_overwrite(src, dst):
         except OSError:
             pass
         raise
-    os.remove(src)
+    try:
+        os.remove(src)
+    except OSError as e:
+        logger.warning(f'清理暂存文件失败（目标已发布，稍后清理）: {src}: {e}')
 
 
 def _commit_stage(stage_dir, final_dir):
-    """把临时目录里的产物提交到最终目录，返回已提交目标路径列表用于失败回滚"""
+    """把临时目录里的产物提交到最终目录，返回[(已提交目标路径, 文件身份)]用于失败回滚"""
     moved = []
     created_dirs = []
 
@@ -1050,13 +1125,11 @@ def _commit_stage(stage_dir, final_dir):
         for src, dst, target_dir in entries:
             created_dirs.extend(_ensure_dirs(target_dir))
             _publish_file_no_overwrite(src, dst)
-            moved.append(dst)
+            moved.append((dst, _file_identity(dst)))
     except Exception:
-        for dst in reversed(moved):
-            try:
-                os.remove(dst)
-            except OSError:
-                pass
+        kept = _remove_published_files(moved)
+        if kept:
+            logger.warning('回滚元数据时发现目标已被其他程序替换，保留现场: ' + '; '.join(kept))
         _remove_empty_dirs(created_dirs)
         raise
     return moved
@@ -1187,11 +1260,9 @@ def RunNormalMode(all_movies):
                     moved = _commit_stage(stage_dir, final_abs)
                     missing_final = [rel for rel in required_rel if not os.path.isfile(os.path.join(final_abs, rel))]
                     if missing_final:
-                        for dst in reversed(moved or []):
-                            try:
-                                os.remove(dst)
-                            except OSError:
-                                pass
+                        kept = _remove_published_files(moved)
+                        if kept:
+                            logger.warning('清理提交产物时发现目标已被其他程序替换，保留现场: ' + '; '.join(kept))
                         raise RuntimeError('提交后缺少必要产物: ' + ', '.join(missing_final))
                 except Exception:
                     _rollback_renamed_videos(movie, use_hardlink)
@@ -1349,15 +1420,19 @@ def download_cover(covers, fanart_path, big_covers=[]):
     logger.debug('big_covers:'+str(big_covers) + ', covers'+str(covers))
     return None
 
+_SUPPORTED_PIC_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')
+
+
 def get_pic_path(fanart_path, url):
-    fanart_base = os.path.splitext(fanart_path)[0]
-    pic_extend = url.split('.')[-1]
-    # 判断 url 是否带？后面的参数
-    if '?' in pic_extend:
-        pic_extend = pic_extend.split('?')[0]
-        
-    pic_path = fanart_base + "." + pic_extend
-    return pic_path
+    fanart_base, fanart_ext = os.path.splitext(fanart_path)
+    if url.startswith(('http://', 'https://', '//')):
+        url_path = urlsplit(url).path
+    else:
+        url_path = url.split('?', 1)[0].split('#', 1)[0]
+    ext = os.path.splitext(url_path)[1].lower()
+    if ext not in _SUPPORTED_PIC_EXTS:
+        ext = fanart_ext.lower() if fanart_ext.lower() in _SUPPORTED_PIC_EXTS else '.jpg'
+    return fanart_base + ext
 
 def error_exit(success, err_info):
     """检查业务逻辑是否成功完成，如果失败则报错退出程序"""

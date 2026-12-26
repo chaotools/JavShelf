@@ -13,6 +13,7 @@ import pytest
 from PIL import Image
 
 from javsp import __main__ as main
+from javsp import datatype as datatype_mod
 from javsp.config import Cfg
 from javsp.datatype import Movie, MovieInfo
 from javsp.file import scan_movies
@@ -72,7 +73,7 @@ def test_retry_after_second_disc_move_error(library, monkeypatch):
     parts = [library / f'ABC-123.CD{i}.mp4' for i in (1, 2)]
     for part in parts:
         part.write_bytes(part.name.encode())
-    move = shutil.move
+    move = datatype_mod.move_file_no_overwrite
 
     def fail_on_second(src, dst, *args, **kwargs):
         if Path(src) == parts[1]:
@@ -82,7 +83,7 @@ def test_retry_after_second_disc_move_error(library, monkeypatch):
     movies = scan_movies(str(library))
     assert len(movies) == 1 and len(movies[0].files) == 2
     with monkeypatch.context() as patch:
-        patch.setattr(shutil, 'move', fail_on_second)
+        patch.setattr(datatype_mod, 'move_file_no_overwrite', fail_on_second)
         assert not main.RunNormalMode(movies)
     # 模拟占用已解除，检查视频回滚后能否直接重试。
     assert all(p.read_bytes() == p.name.encode() for p in parts)

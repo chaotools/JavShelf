@@ -166,24 +166,28 @@ def scan_movies(root: str) -> List[Movie]:
                     fail.files = [fullpath]
                     failed_items.append(fail)
                     logger.error(f"无法提取影片番号: '{fullpath}'")
-    # 多分片影片容易有文件大小低于阈值的子片：需与同目录已有影片的分片结构一致才归入
+    # 多分片影片容易有文件大小低于阈值的子片：先按(编号, 目录)收齐候选，再对整组校验分片结构
     has_avid = {}
+    small_groups = {}
     skipped_small = []
     for fullpath in small_video_files:
         dvdid, cid = _detect_ids(fullpath)
         avid = cid if cid else dvdid
-        merged = False
         if avid and avid in dic:
-            same_dir = [f for f in dic[avid] if os.path.dirname(f) == os.path.dirname(fullpath)]
-            if same_dir and _normalize_slice_files(same_dir + [fullpath]) is not None:
-                dic[avid].append(fullpath)
-                merged = True
-        if not merged:
-            name_dvdid, name_cid = _detect_ids(os.path.basename(fullpath))
-            name_avid = name_cid if name_cid else name_dvdid
-            if name_avid:
-                has_avid[fullpath] = name_avid
+            small_groups.setdefault((avid, os.path.dirname(fullpath)), []).append(fullpath)
+        else:
             skipped_small.append(fullpath)
+    for (avid, dirname), candidates in small_groups.items():
+        same_dir = [f for f in dic[avid] if os.path.dirname(f) == dirname]
+        if same_dir and _normalize_slice_files(same_dir + candidates) is not None:
+            dic[avid].extend(candidates)
+            continue
+        skipped_small.extend(candidates)
+    for fullpath in skipped_small:
+        name_dvdid, name_cid = _detect_ids(os.path.basename(fullpath))
+        name_avid = name_cid if name_cid else name_dvdid
+        if name_avid:
+            has_avid[fullpath] = name_avid
     # 对于前面忽略的视频生成一个简单的提示
     skipped_files = sorted(skipped_small)
     skipped_cnt = len(skipped_files)

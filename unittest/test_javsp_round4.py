@@ -15,6 +15,7 @@ import requests
 from PIL import Image
 
 from javsp import __main__ as main
+from javsp import datatype as datatype_mod
 from javsp.config import Cfg
 from javsp.datatype import Movie, MovieInfo
 from javsp.file import scan_movies
@@ -118,7 +119,7 @@ def test_part_rollback_never_replaces_new_source(library, monkeypatch):
     out = library / 'out'
     out.mkdir()
     movie.save_dir, movie.basename = str(out), 'ABC-123'
-    move = shutil.move
+    move = datatype_mod.move_file_no_overwrite
 
     def second_fails(src, dst, *args, **kwargs):
         if Path(src) == parts[1]:
@@ -127,7 +128,7 @@ def test_part_rollback_never_replaces_new_source(library, monkeypatch):
             raise PermissionError('second file busy')
         return move(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(shutil, 'move', second_fails)
+    monkeypatch.setattr(datatype_mod, 'move_file_no_overwrite', second_fails)
     with pytest.raises(OSError):
         movie.rename_files()
     assert parts[0].read_bytes() == b'new arrival'
