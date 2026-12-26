@@ -239,16 +239,7 @@ class Movie:
                 logger.error(f'移动失败后回滚不完整，请手动核对以下文件: {detail}')
             raise
         self.new_paths = new_paths
-        dir = os.path.dirname(self.files[0])
-        # 如果移动文件后目录为空则删除该目录（但不能删除扫描根目录/当前工作目录）
-        if os.path.abspath(dir) == os.path.abspath(os.getcwd()):
-            return
-        try:
-            if len(os.listdir(dir)) == 0:
-                os.rmdir(dir)
-        except OSError:
-            # 多线程并发整理时，其他线程可能已删除该空目录
-            pass
+        # 源目录清理由上层在元数据提交并验证全部完成后再执行
 
 
 class GenreMap(dict):

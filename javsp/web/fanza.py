@@ -74,46 +74,57 @@ def resp2html_wrapper(resp):
     return html
 
 
+def _copy_info(src: MovieInfo, dst: MovieInfo):
+    """把校验通过的候选结果写回目标对象"""
+    keep_dvdid = dst.dvdid
+    for key, value in vars(src).items():
+        setattr(dst, key, value)
+    if keep_dvdid is not None and dst.dvdid is None:
+        dst.dvdid = keep_dvdid
+
+
 def parse_data(movie: MovieInfo):
-    """解析指定番号的影片数据"""
+    """解析指定番号的影片数据（候选结果先放入独立对象，校验编号匹配后才写回）"""
     requested_cid = movie.cid
-    default_url = f'{base_url}/digital/videoa/-/detail/=/cid={movie.cid}/'
+    default_url = f'{base_url}/digital/videoa/-/detail/=/cid={requested_cid}/'
     r0 = request.get(default_url, delay_raise=True)
     if r0.status_code == 404:
-        urls = get_urls_of_cid(movie.cid)
+        urls = get_urls_of_cid(requested_cid)
         parsed = False
+        last_error = None
         for idx, d in enumerate(urls):
             func_name = f"parse_{d['type']}_page"
-            if func_name in globals():
-                parse_func = globals()[func_name]
-            else:
+            if func_name not in globals():
                 logger.debug(f"不知道怎么解析 fanza {d['type']} 的页面: {d['url']}")
                 continue
+            parse_func = globals()[func_name]
             r = request.get(d['url'])
             html = resp2html_wrapper(r)
             try:
-                parse_func(movie, html)
-                if (movie.cid or '').strip().lower() != (requested_cid or '').strip().lower():
-                    raise WebsiteError(f'FANZA详情页cid与请求不一致: {movie.cid} != {requested_cid}')
+                candidate = MovieInfo(cid=requested_cid)
+                parse_func(candidate, html)
+                if (candidate.cid or '').strip().lower() != (requested_cid or '').strip().lower():
+                    raise WebsiteError(f'FANZA详情页cid与请求不一致: {candidate.cid} != {requested_cid}')
+                _copy_info(candidate, movie)
                 movie.url = d['url']
                 parsed = True
                 break
-            except Exception:
+            except Exception as e:
+                last_error = e
                 logger.debug(f"Fail to parse {d['url']}", exc_info=True)
-                if idx == len(urls) - 1:
-                    logger.warning(f"在fanza查找到的cid={requested_cid}的影片页面均解析失败")
-                    raise
         if not parsed:
+            if last_error is not None:
+                logger.warning(f"在fanza查找到的cid={requested_cid}的影片页面均解析失败")
+                raise last_error
             logger.warning(f"在fanza搜索到的cid={requested_cid}的结果均无可解析页面")
             raise MovieNotFoundError(__name__, requested_cid)
     else:
         html = resp2html_wrapper(r0)
-        parse_videoa_page(movie, html)
-        if (movie.cid or '').strip().lower() != (requested_cid or '').strip().lower():
-            # 恢复请求的cid，避免错误结果参与命名或汇总
-            found_cid = movie.cid
-            movie.cid = requested_cid
-            raise WebsiteError(f'FANZA详情页cid与请求不一致: {found_cid} != {requested_cid}')
+        candidate = MovieInfo(cid=requested_cid)
+        parse_videoa_page(candidate, html)
+        if (candidate.cid or '').strip().lower() != (requested_cid or '').strip().lower():
+            raise WebsiteError(f'FANZA详情页cid与请求不一致: {candidate.cid} != {requested_cid}')
+        _copy_info(candidate, movie)
         movie.url = default_url
 
 
@@ -127,6 +138,7 @@ def _score_from_rating_img(score_img: str):
 
 def parse_videoa_page(movie: MovieInfo, html):
     """解析AV影片的页面布局"""
+    requested_cid = movie.cid
     title = html.xpath("//div[@class='hreview']/h1/text()")[0]
     # 注意: 浏览器在渲染时会自动加上了'tbody'字段，但是原始html网页中并没有，因此xpath解析时还是要按原始网页的来
     container = html.xpath("//table[@class='mg-b12']/tr/td")[0]
@@ -177,21 +189,24 @@ def parse_videoa_page(movie: MovieInfo, html):
                 movie.score = score
     
     if Cfg().crawler.hardworking:
-        # 预览视频是动态加载的，不在静态网页中
-        video_url = f'{base_url}/service/digitalapi/-/html5_player/=/cid={movie.cid}'
-        html2 = request.get_html(video_url)
-        # 目前用到js脚本的地方不多，所以不使用专门的js求值模块，先用正则提取文本然后用json解析数据
-        script = html2.xpath("//script[contains(text(),'getElementById(\"dmmplayer\")')]/text()")[0].strip()
-        match = re.search(r'\{.*\}', script)
-        # 主要是为了捕捉json.loads的异常，但是也借助try-except判断是否正则表达式是否匹配
+        # 预览视频是动态加载的，不在静态网页中，属于可选字段；失败不影响已解析的字段
+        video_url = f'{base_url}/service/digitalapi/-/html5_player/=/cid={requested_cid or cid}'
         try:
-            data = json.loads(match.group())
-            video_url = data.get('src')
-            if video_url and video_url.startswith('//'):
-                video_url = 'https:' + video_url
-            movie.preview_video = video_url
+            html2 = request.get_html(video_url)
+            # 目前用到js脚本的地方不多，所以不使用专门的js求值模块，先用正则提取文本然后用json解析数据
+            scripts = html2.xpath("//script[contains(text(),'getElementById(\"dmmplayer\")')]/text()")
+            if not scripts:
+                logger.debug('预览页未找到 dmmplayer 脚本，跳过预览视频解析')
+            else:
+                script = scripts[0].strip()
+                match = re.search(r'\{.*\}', script)
+                data = json.loads(match.group())
+                video_url = data.get('src')
+                if video_url and video_url.startswith('//'):
+                    video_url = 'https:' + video_url
+                movie.preview_video = video_url
         except Exception as e:
-            logger.debug('解析视频地址时异常: ' + repr(e))
+            logger.warning(f'解析预览视频失败（已忽略）: {e}')
 
     movie.cid = cid
     movie.title = title

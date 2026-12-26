@@ -1,12 +1,33 @@
 """与操作nfo文件相关的功能"""
+import os
 import json
+import tempfile
 
-from lxml.etree import tostring
+from lxml.etree import tostring, fromstring
 from lxml.builder import E
 
 
 from javsp.datatype import MovieInfo
 from javsp.config import Cfg
+
+
+def _atomic_write_text(path, text, encoding='utf-8'):
+    """先写同目录临时文件，写入完成后替换目标，避免中断破坏旧文件"""
+    directory = os.path.dirname(os.path.abspath(path)) or '.'
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.javsp_tmp_', dir=directory)
+    os.close(fd)
+    try:
+        with open(tmp_path, 'wt', encoding=encoding) as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def write_nfo(info: MovieInfo, nfo_file):
@@ -111,13 +132,14 @@ def write_nfo(info: MovieInfo, nfo_file):
             else:
                 nfo.append(E.actor(E.name(i)))
 
-    with open(nfo_file, 'wt', encoding='utf-8') as f:
-        f.write(tostring(nfo, encoding='unicode', pretty_print=True,
-                         doctype='<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>'))
+    content = tostring(nfo, encoding='unicode', pretty_print=True,
+                       doctype='<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>')
+    fromstring(content.encode('utf-8'))  # 校验生成的 XML 可以正常解析
+    _atomic_write_text(nfo_file, content)
 
 
 def write_movie_json(movie, json_file):
-    """将合并后的完整字段以及各站点原始数据写入 JSON 侧车文件"""
+    """将合并后的完整字段以及各站点原始数据写入 JSON 侧车文件（原子写入）"""
     info = movie.info
     data = {}
     for key, value in vars(info).items():
@@ -127,8 +149,23 @@ def write_movie_json(movie, json_file):
     sources = getattr(movie, 'crawler_sources', None)
     if sources:
         data['sources'] = sources
-    with open(json_file, 'wt', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+    directory = os.path.dirname(os.path.abspath(json_file)) or '.'
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.javsp_tmp_', suffix='.json', dir=directory)
+    os.close(fd)
+    try:
+        with open(tmp_path, 'wt', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+        with open(tmp_path, 'rt', encoding='utf-8') as f:
+            json.load(f)
+        os.replace(tmp_path, json_file)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 if __name__ == "__main__":

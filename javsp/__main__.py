@@ -951,26 +951,53 @@ def _remove_empty_dirs(created):
             pass
 
 
+def _cleanup_empty_source_dir(movie: Movie):
+    """全部产物提交成功后再清理已搬空的源目录"""
+    if not movie.files:
+        return
+    src_dir = os.path.dirname(movie.files[0])
+    root = os.path.abspath(os.getcwd())
+    if not src_dir or os.path.abspath(src_dir) == root:
+        return
+    try:
+        if os.path.isdir(src_dir) and not os.listdir(src_dir):
+            os.rmdir(src_dir)
+    except OSError:
+        pass
+
+
 def _commit_stage(stage_dir, final_dir):
     """把临时目录里的产物提交到最终目录，返回已提交目标路径列表用于失败回滚"""
     moved = []
+    created_dirs = []
+
+    def _raise_walk_error(err):
+        raise err
+
     try:
-        for dirpath, dirnames, filenames in os.walk(stage_dir):
+        entries = []
+        for dirpath, dirnames, filenames in os.walk(stage_dir, onerror=_raise_walk_error):
             rel_dir = os.path.relpath(dirpath, stage_dir)
             target_dir = final_dir if rel_dir == '.' else os.path.join(final_dir, rel_dir)
-            if filenames:
-                os.makedirs(target_dir, exist_ok=True)
             for name in filenames:
-                src = os.path.join(dirpath, name)
-                dst = os.path.join(target_dir, name)
-                os.replace(src, dst)
-                moved.append(dst)
+                entries.append((os.path.join(dirpath, name), os.path.join(target_dir, name), target_dir))
+        # 先检查全部目标，任何已存在的文件都不覆盖
+        for _, dst, _ in entries:
+            if os.path.exists(dst):
+                raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+        for src, dst, target_dir in entries:
+            created_dirs.extend(_ensure_dirs(target_dir))
+            if os.path.exists(dst):
+                raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+            os.replace(src, dst)
+            moved.append(dst)
     except Exception:
         for dst in reversed(moved):
             try:
                 os.remove(dst)
             except OSError:
                 pass
+        _remove_empty_dirs(created_dirs)
         raise
     return moved
 
@@ -982,16 +1009,21 @@ def _rollback_renamed_videos(movie: Movie, use_hardlink: bool):
         return
     failed = []
     for src, dst in zip(movie.files, new_paths):
+        if not os.path.exists(dst):
+            continue
         try:
-            if os.path.exists(dst):
-                if use_hardlink:
-                    os.remove(dst)
-                else:
-                    shutil.move(dst, src)
+            if use_hardlink:
+                os.remove(dst)
+            else:
+                if os.path.exists(src):
+                    failed.append((src, dst, '源路径已出现同名文件'))
+                    continue
+                os.makedirs(os.path.dirname(os.path.abspath(src)), exist_ok=True)
+                shutil.move(dst, src)
         except Exception as e:
             failed.append((src, dst, e))
     if failed:
-        detail = '; '.join(f'"{d}" -> "{s}" 失败: {e}' for s, d, e in failed)
+        detail = '; '.join(f'视频仍在 "{d}"，目标 "{s}" 失败: {e}' for s, d, e in failed)
         logger.error(f'回滚视频文件失败，请手动核对: {detail}')
 
 
@@ -1093,18 +1125,33 @@ def RunNormalMode(all_movies):
                 rel_nfo = os.path.relpath(movie.nfo_file, stage_dir)
                 rel_fanart = os.path.relpath(movie.fanart_file, stage_dir)
                 rel_poster = os.path.relpath(movie.poster_file, stage_dir)
+                rel_json = os.path.relpath(os.path.splitext(movie.nfo_file)[0] + '.json', stage_dir)
+                required_rel = (rel_nfo, rel_fanart, rel_poster, rel_json)
+                missing_stage = [rel for rel in required_rel if not os.path.isfile(os.path.join(stage_dir, rel))]
+                if missing_stage:
+                    raise RuntimeError('临时目录缺少必要产物: ' + ', '.join(missing_stage))
                 movie.save_dir = final_save_dir
                 movie.nfo_file = os.path.join(final_save_dir, rel_nfo)
                 movie.fanart_file = os.path.join(final_save_dir, rel_fanart)
                 movie.poster_file = os.path.join(final_save_dir, rel_poster)
-                created_dirs.extend(_ensure_dirs(os.path.abspath(final_save_dir)))
+                final_abs = os.path.abspath(final_save_dir)
+                created_dirs.extend(_ensure_dirs(final_abs))
                 use_hardlink = Cfg().summarizer.path.hard_link
                 movie.rename_files(use_hardlink)
                 try:
-                    _commit_stage(stage_dir, os.path.abspath(final_save_dir))
+                    moved = _commit_stage(stage_dir, final_abs)
+                    missing_final = [rel for rel in required_rel if not os.path.isfile(os.path.join(final_abs, rel))]
+                    if missing_final:
+                        for dst in reversed(moved or []):
+                            try:
+                                os.remove(dst)
+                            except OSError:
+                                pass
+                        raise RuntimeError('提交后缺少必要产物: ' + ', '.join(missing_final))
                 except Exception:
                     _rollback_renamed_videos(movie, use_hardlink)
                     raise
+                _cleanup_empty_source_dir(movie)
                 shutil.rmtree(stage_dir, ignore_errors=True)
                 stage_dir = None
                 created_dirs = []
@@ -1195,11 +1242,15 @@ def rename_actress_dirs(root):
 
 
 def cleanup_empty_dirs(root):
-    """清理整理目录下没有任何文件的空文件夹（由历史空目录/改名残留产生）"""
+    """清理整理目录下没有任何文件的空文件夹（跳过扫描排除规则中的目录）"""
     root = os.path.abspath(root)
+    ignore_folder_name_pattern = re.compile('|'.join(Cfg().scanner.ignored_folder_name_pattern))
     removed = 0
     for dirpath, dirnames, filenames in os.walk(root, topdown=False):
         if os.path.abspath(dirpath) == root:
+            continue
+        rel_parts = os.path.relpath(dirpath, root).split(os.sep)
+        if any(ignore_folder_name_pattern.match(p) for p in rel_parts):
             continue
         try:
             if not os.listdir(dirpath):
@@ -1314,10 +1365,9 @@ def entry():
         reviewMovieID(movies, root)
     processed = RunNormalMode(movies)
     if not Cfg().summarizer.move_files and not Cfg().scanner.only_ids:
-        # 全量重刮收尾：仅完整重刮时做全库清理/女优目录中文化；只重试部分影片时不动其他目录
+        # 全量重刮收尾：只处理本次整理涉及的目录，不做全库空目录清理/任意目录改名
         if (Cfg().translator.engine and getattr(Cfg().translator.fields, 'actress', False)):
             rename_actress_dirs(os.getcwd())
-        cleanup_empty_dirs(os.getcwd())
 
     sys.exit(0 if processed else 1)
 

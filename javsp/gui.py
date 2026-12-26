@@ -675,7 +675,12 @@ class MainWindow(QMainWindow):
             ]
             items = new_failed + remaining
         else:
-            items = new_failed
+            has_result = bool(self.failed_items or self.summary or self.done or self.total or self.succeeded_ids)
+            if exit_code not in (0, None) and not has_result:
+                # 尚未输出任何有效结果的异常退出（如启动/扫描前失败）：保留原有失败记录
+                items = old_items
+            else:
+                items = new_failed
         records[key] = {
             'time': time.strftime('%Y-%m-%d %H:%M:%S'),
             'mode': self.last_run.get('mode'),
