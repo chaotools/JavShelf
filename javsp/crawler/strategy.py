@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import logging
 import threading
+
+logger = logging.getLogger('javsp.crawler.strategy')
 
 STRATEGIES = ('fast', 'balanced', 'full')
 DEFAULT_STRATEGY = 'full'
@@ -109,6 +112,8 @@ class SiteMetrics:
         self.min_samples = int(min_samples)
         self._lock = threading.RLock()
         self._records = {}
+        self._cache = {}
+        self._supplements = {}
 
     def record(self, site, outcome, elapsed_ms=None, fields=None):
         entry = {
@@ -120,9 +125,21 @@ class SiteMetrics:
             queue = self._records.setdefault(str(site), deque(maxlen=self.window))
             queue.append(entry)
 
+    def record_cache(self, site, hit: bool):
+        with self._lock:
+            counts = self._cache.setdefault(str(site), {'hit': 0, 'miss': 0})
+            counts['hit' if hit else 'miss'] += 1
+
+    def record_supplement(self, site):
+        with self._lock:
+            site = str(site)
+            self._supplements[site] = self._supplements.get(site, 0) + 1
+
     def clear(self):
         with self._lock:
             self._records.clear()
+            self._cache.clear()
+            self._supplements.clear()
 
     def sample_count(self, site) -> int:
         with self._lock:
@@ -164,6 +181,47 @@ class SiteMetrics:
             if row['outcome'] == 'success':
                 fields.update(row['fields'])
         return fields
+
+    def site_summary(self) -> dict:
+        """返回按站点汇总的耗时、命中、补抓和字段贡献。"""
+        with self._lock:
+            sites = set(self._records) | set(self._cache) | set(self._supplements)
+            cache = {site: dict(counts) for site, counts in self._cache.items()}
+            supplements = dict(self._supplements)
+        summary = {}
+        for site in sorted(sites):
+            rows = self._records_for(site)
+            cached = cache.get(site, {'hit': 0, 'miss': 0})
+            fields = set()
+            for row in rows:
+                if row['outcome'] == 'success':
+                    fields.update(row['fields'])
+            tracked = sorted(fields & set(TRACKED_FIELDS))
+            summary[site] = {
+                'samples': len(rows),
+                'success_rate': round(self.success_rate(site), 4),
+                'avg_elapsed_ms': round(self.avg_elapsed_ms(site), 3),
+                'field_contribution': len(tracked),
+                'fields': tracked,
+                'cache_hits': int(cached.get('hit', 0)),
+                'cache_misses': int(cached.get('miss', 0)),
+                'supplements': int(supplements.get(site, 0)),
+            }
+        return summary
+
+    def log_site_summary(self, target_logger=None):
+        summary = self.site_summary()
+        if not summary:
+            return
+        target_logger = target_logger or logger
+        parts = []
+        for site, info in summary.items():
+            parts.append(
+                f"{site}（成功{info['success_rate']:.0%}，均耗时{info['avg_elapsed_ms']:.1f}ms，"
+                f"字段{info['field_contribution']}，补抓{info['supplements']}，"
+                f"缓存命中{info['cache_hits']}/未命中{info['cache_misses']}）"
+            )
+        target_logger.info('站点汇总: ' + '；'.join(parts))
 
     def rank_sites(self, sites):
         """样本不足时保持静态顺序；样本足够时按成功率、字段贡献、耗时排序。"""
@@ -257,3 +315,7 @@ def reset_metrics():
 
 def record_crawl_outcome(site, outcome, elapsed_ms=None, fields=None):
     _global_metrics.record(site, outcome, elapsed_ms=elapsed_ms, fields=fields)
+
+
+def log_site_summary(target_logger=None):
+    _global_metrics.log_site_summary(target_logger)

@@ -172,6 +172,23 @@ class MainWindow(QMainWindow):
         opts_row.addStretch(1)
         form.addRow('选项：', opts_row)
 
+        accel_row = QHBoxLayout()
+        self.strategy_combo = QComboBox()
+        self.strategy_combo.addItem('精细（全部可用站点）', 'full')
+        self.strategy_combo.addItem('均衡（主站点+缺字段补抓）', 'balanced')
+        self.strategy_combo.addItem('极速（必要字段优先）', 'fast')
+        self.cache_check = QCheckBox('启用本地缓存')
+        self.cache_check.setChecked(False)
+        self.refresh_check = QCheckBox('强制刷新缓存')
+        self.refresh_check.setChecked(False)
+        accel_row.addWidget(self.strategy_combo)
+        accel_row.addSpacing(12)
+        accel_row.addWidget(self.cache_check)
+        accel_row.addSpacing(12)
+        accel_row.addWidget(self.refresh_check)
+        accel_row.addStretch(1)
+        form.addRow('抓取策略：', accel_row)
+
         fanart_row = QHBoxLayout()
         self.fanart_check = QCheckBox('下载剧照（extrafanart）')
         self.fanart_check.setChecked(False)
@@ -256,6 +273,15 @@ class MainWindow(QMainWindow):
             base_cfg = yaml.safe_load((self.app_dir / 'config.yml').read_text(encoding='utf-8')) or {}
             enabled = bool(base_cfg.get('summarizer', {}).get('extra_fanarts', {}).get('enabled', False))
             self.fanart_check.setChecked(enabled)
+            strategy = (base_cfg.get('crawler') or {}).get('strategy', 'full')
+            if strategy not in ('full', 'balanced', 'fast'):
+                strategy = 'full'
+            idx = self.strategy_combo.findData(strategy)
+            if idx >= 0:
+                self.strategy_combo.setCurrentIndex(idx)
+            storage_cfg = base_cfg.get('storage') or {}
+            self.cache_check.setChecked(bool(storage_cfg.get('cache_enabled', False)))
+            self.refresh_check.setChecked(bool(storage_cfg.get('cache_refresh', False)))
         except Exception:
             pass
         self._update_mode_hint()
@@ -267,6 +293,9 @@ class MainWindow(QMainWindow):
         self.mode_combo.setEnabled(not fill and not thumbs)
         self.translate_check.setEnabled(not fill and not thumbs)
         self.fanart_check.setEnabled(not fill and not thumbs)
+        self.strategy_combo.setEnabled(not fill and not thumbs)
+        self.cache_check.setEnabled(not fill and not thumbs)
+        self.refresh_check.setEnabled(not fill and not thumbs)
         self.fill_fanarts_check.setEnabled(not thumbs)
         self.update_thumbs_check.setEnabled(not fill)
         if fill:
@@ -396,6 +425,10 @@ class MainWindow(QMainWindow):
             self.service_label.setText('翻译服务：未启用')
             self._launch_job()
 
+    def _selected_strategy(self) -> str:
+        value = self.strategy_combo.currentData()
+        return value if value in ('full', 'balanced', 'fast') else 'full'
+
     def _prepare_config(self, input_dir: Path, rescan: bool, only_ids=None, fill_only=False, update_thumbs=False) -> Path:
         base = self.app_dir / 'config.yml'
         if not base.exists():
@@ -406,6 +439,13 @@ class MainWindow(QMainWindow):
         cfg['scanner']['only_ids'] = list(only_ids or [])
         cfg['other']['workers'] = int(self.workers_spin.value())
         cfg['other']['update_actor_thumbs'] = bool(update_thumbs)
+        cfg.setdefault('crawler', {})['strategy'] = self._selected_strategy()
+        storage_cfg = cfg.get('storage')
+        if not isinstance(storage_cfg, dict):
+            storage_cfg = {}
+        storage_cfg['cache_enabled'] = bool(self.cache_check.isChecked())
+        storage_cfg['cache_refresh'] = bool(self.refresh_check.isChecked())
+        cfg['storage'] = storage_cfg
         if rescan:
             cfg['scanner']['skip_nfo_dir'] = False
             cfg['summarizer']['move_files'] = False

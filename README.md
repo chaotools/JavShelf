@@ -53,6 +53,17 @@
 
 更详细的使用说明请前往 [JavSP Wiki](https://github.com/Yuukiy/JavSP/wiki) 查看
 
+## 加速与缓存（阶段 A）
+
+默认行为保持兼容：`crawler.strategy: full`（精细模式），`storage.cache_enabled: false`（缓存关闭）。可按需在 `config.yml` 或 GUI 中开启：
+
+- `crawler.strategy`：`full` 精细（全部可用站点）/ `balanced` 均衡（少量主站点，按缺少的简介、演员、封面、评分补抓）/ `fast` 极速（只取必要字段，可能缺少评分等可选字段）；非普通编号默认精细。
+- `storage.cache_enabled`：启用本地 SQLite 缓存（站点结果、图片、译文）。`state_dir` 留空使用系统用户数据目录（Windows 为 `%LOCALAPPDATA%/JavSP`），`cache_max_mib` 为容量上限，`cache_refresh: true` 强制刷新缓存；GUI 提供“抓取策略”“启用本地缓存”“强制刷新缓存”控件。
+- `translation_runtime`：`max_inflight`（本地模型并发上限）、`idle_minutes`（空闲释放分钟）、`glossary_revision`（词典版本）、`model_version`（模型权重大版本）。
+- 站点汇总（耗时、字段贡献、补抓、缓存命中）会写入运行日志；`python tools/bench.py --scenario strategy_compare --scenario cache_rounds` 可离线复现对照，详见 [阶段 A 发布说明](./docs/releases/phase-a.md)。
+
+回切：将 `crawler.strategy` 改回 `full` 并设 `storage.cache_enabled: false`；缓存库损坏或要清理时可直接删除状态目录下的 `cache.db`，不会影响媒体文件和现有 `movie.json`/`movie.nfo`。
+
 如果使用的时候遇到问题也欢迎给我反馈😊
 
 ## 问题反馈

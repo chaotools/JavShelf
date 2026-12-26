@@ -25,6 +25,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -46,7 +47,7 @@ if _REPO_ROOT not in sys.path:
 # 顶层导入会让本工具的 --help 被 JavSP 的参数解析器抢先处理。
 BENCH_VERSION = 1
 MOCK_SITE = 'javbus'
-SCENARIO_NAMES = ('small_batch', 'fault_injection')
+SCENARIO_NAMES = ('small_batch', 'fault_injection', 'strategy_compare', 'cache_rounds')
 
 # 分段耗时由 A02 的结构化事件补齐，当前全部留空
 STAGES = ('scan', 'crawl', 'summary', 'translate', 'download', 'process', 'commit', 'finish')
@@ -59,6 +60,8 @@ CORE_FIELDS = (
 )
 
 FAULT_MOVIES = tuple(f'ABC-{n}' for n in range(101, 109))
+STRATEGY_SITES = ('javbus', 'javdb', 'javlib', 'jav321')
+STRATEGY_MOVIES = tuple(f'ABC-{n}' for n in range(101, 109))
 
 _FAILURE_LINE = re.compile(r'整理失败 \[([^\]]+)\]:\s*(.*)')
 _MISSING = object()
@@ -70,6 +73,9 @@ class Variant:
     workers: int = 1
     hard_link: bool = False
     retry: int = 3
+    strategy: str = 'full'
+    cache_mode: str = 'disabled'
+    multi_site: bool = False
 
 
 class Recorder:
@@ -107,6 +113,8 @@ def _small_batch_files():
 def _scenario_codes(scenario):
     if scenario == 'small_batch':
         return [code for code, _ in _small_batch_files()]
+    if scenario in ('strategy_compare', 'cache_rounds'):
+        return list(STRATEGY_MOVIES)
     return list(FAULT_MOVIES)
 
 
@@ -114,7 +122,7 @@ def _write_inputs(root: Path, scenario: str):
     if scenario == 'small_batch':
         entries = _small_batch_files()
     else:
-        entries = [(code, [f'{code}.mp4']) for code in FAULT_MOVIES]
+        entries = [(code, [f'{code}.mp4']) for code in _scenario_codes(scenario)]
     for code, names in entries:
         folder = root / '输入' / code
         folder.mkdir(parents=True)
@@ -182,7 +190,7 @@ def _make_crawler_parser(scenario, recorder):
     def parse_data(info):
         code = info.dvdid
         recorder.site_call(MOCK_SITE)
-        if scenario == 'small_batch':
+        if scenario in ('small_batch', 'cache_rounds'):
             _fill_mock_info(info, code)
             return
         if code == 'ABC-104':
@@ -205,6 +213,24 @@ def _make_crawler_parser(scenario, recorder):
         _fill_mock_info(info, code)
 
     return parse_data
+
+
+def _make_strategy_site_parsers(recorder):
+    """多站点模拟：javbus/javdb 为主站，javlib/jav321 为可补抓站点。"""
+    parsers = {}
+
+    def make(site):
+        def parse_data(info):
+            code = info.dvdid
+            recorder.site_call(site)
+            _fill_mock_info(info, code)
+            if site in ('javbus', 'jav321'):
+                info.score = None
+        return parse_data
+
+    for site in STRATEGY_SITES:
+        parsers[site] = make(site)
+    return parsers
 
 
 class _ListHandler(logging.Handler):
@@ -245,6 +271,23 @@ def _mock_site_module(parser):
             sys.modules.pop(name, None)
         else:
             sys.modules[name] = old
+
+
+@contextlib.contextmanager
+def _mock_site_modules(parsers):
+    olds = {}
+    for site, parser in parsers.items():
+        name = 'javsp.web.' + site
+        olds[name] = sys.modules.get(name, _MISSING)
+        sys.modules[name] = SimpleNamespace(parse_data=parser)
+    try:
+        yield
+    finally:
+        for name, old in olds.items():
+            if old is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
 
 
 @contextlib.contextmanager
@@ -417,13 +460,13 @@ def _config_summary(variant: Variant):
     from javsp.config import Cfg
 
     cfg = Cfg()
-    return {
+    summary = {
         'workers': variant.workers,
         'hard_link': variant.hard_link,
         'move_files': True,
         'translator_engine': None,
         'extra_fanarts': False,
-        'crawler_sites': [MOCK_SITE],
+        'crawler_sites': list(STRATEGY_SITES) if variant.multi_site else [MOCK_SITE],
         'network_retry': variant.retry,
         'sleep_after_scraping': 'disabled-by-bench',
         'output_folder_pattern': cfg.summarizer.path.output_folder_pattern,
@@ -432,6 +475,10 @@ def _config_summary(variant: Variant):
         'mock_network': True,
         'simulated_latency': 'none',
     }
+    if variant.scenario in ('strategy_compare', 'cache_rounds'):
+        summary['strategy'] = variant.strategy
+        summary['cache_mode'] = variant.cache_mode
+    return summary
 
 
 def _git_info():
@@ -497,19 +544,29 @@ def _stage_timings(events):
     return result
 
 
-def _run_variant(variant: Variant, repeat_index: int, versions: dict):
+def _run_variant(variant: Variant, repeat_index: int, versions: dict, state_dir=None):
     from javsp import __main__ as javsp_main
     from javsp.config import Cfg, CrawlerID
     from javsp.core import events as event_mod
+    from javsp.crawler import strategy as crawl_strategy
     from javsp.file import scan_movies
+    from javsp.storage import cache as storage_cache
+    from javsp.storage import db as storage_db
 
     with tempfile.TemporaryDirectory(prefix='javsp_bench_') as tmp:
         sandbox = Path(tmp)
         _write_inputs(sandbox, variant.scenario)
         recorder = Recorder()
-        parser = _make_crawler_parser(variant.scenario, recorder)
+        if variant.scenario == 'strategy_compare':
+            site_parsers = _make_strategy_site_parsers(recorder)
+            parser = None
+        else:
+            parser = _make_crawler_parser(variant.scenario, recorder)
+            site_parsers = {MOCK_SITE: parser}
         fake_download = _make_download(recorder)
         cfg = Cfg()
+        selection = ([CrawlerID.javbus, CrawlerID.javdb, CrawlerID.javlib, CrawlerID.jav321]
+                     if variant.multi_site else [CrawlerID.javbus])
         overrides = [
             (cfg.scanner, 'minimum_size', 0),
             (cfg.scanner, 'manual', False),
@@ -521,14 +578,29 @@ def _run_variant(variant: Variant, repeat_index: int, versions: dict):
             (cfg.summarizer.extra_fanarts, 'enabled', False),
             (cfg.translator, 'engine', None),
             (cfg.other, 'workers', variant.workers),
-            (cfg.crawler.selection, 'normal', [CrawlerID.javbus]),
+            (cfg.crawler.selection, 'normal', selection),
+            (cfg.crawler, 'strategy', variant.strategy),
             (cfg.network, 'retry', variant.retry),
         ]
+        cache_db = None
+        cache_store = None
+        previous_cache = None
+        cache_stats = None
+        site_summary = None
+        new_scenario = variant.scenario in ('strategy_compare', 'cache_rounds')
+        if new_scenario:
+            crawl_strategy.reset_metrics()
+        if variant.cache_mode in ('cold', 'hot') and state_dir is not None:
+            cache_db = storage_db.open_cache_database(state_dir=state_dir)
+            cache_db.prepare()
+            cache_store = storage_cache.CacheStore(cache_db)
         old_cwd = os.getcwd()
         try:
             os.chdir(sandbox)
+            if cache_store is not None:
+                previous_cache = storage_cache.activate_cache(cache_store)
             with _config_overrides(overrides), \
-                    _mock_site_module(parser), \
+                    _mock_site_modules(site_parsers), \
                     _capture_main_logs(recorder), \
                     _no_sleep(), \
                     _patched_attr(javsp_main, 'download', fake_download), \
@@ -542,6 +614,8 @@ def _run_variant(variant: Variant, repeat_index: int, versions: dict):
                 finally:
                     duration_ms = (time.perf_counter() - start) * 1000.0
                     crawler_stats = _snapshot_crawler_stats()
+                    if new_scenario:
+                        site_summary = crawl_strategy.global_metrics().site_summary()
                     javsp_main.reset_crawler_stats()
                 stages_ms = _stage_timings(event_log.events)
                 event_log.close()
@@ -550,9 +624,19 @@ def _run_variant(variant: Variant, repeat_index: int, versions: dict):
                 failures = _extract_failures(recorder.error_logs, sandbox)
                 config_summary = _config_summary(variant)
         finally:
+            if cache_store is not None:
+                cache_stats = cache_store.stats()
+                storage_cache.deactivate_cache(previous_cache)
+            if cache_db is not None:
+                cache_db.close()
             os.chdir(old_cwd)
 
-        run_id = f'{variant.scenario}_w{variant.workers}_hl{int(variant.hard_link)}_r{repeat_index}'
+        if variant.scenario == 'strategy_compare':
+            run_id = f'{variant.scenario}_{variant.strategy}_r{repeat_index}'
+        elif variant.scenario == 'cache_rounds':
+            run_id = f'{variant.scenario}_{variant.cache_mode}_r{repeat_index}'
+        else:
+            run_id = f'{variant.scenario}_w{variant.workers}_hl{int(variant.hard_link)}_r{repeat_index}'
         crawler_counts = dict(sorted(recorder.site_calls.items()))
         download_count = len(recorder.download_urls)
         failure_types = {}
@@ -591,6 +675,13 @@ def _run_variant(variant: Variant, repeat_index: int, versions: dict):
                 'fields': fields,
             },
         }
+        if variant.scenario == 'strategy_compare':
+            record['strategy'] = variant.strategy
+            record['site_summary'] = site_summary
+        elif variant.scenario == 'cache_rounds':
+            record['cache_mode'] = variant.cache_mode
+            record['cache_stats'] = cache_stats
+            record['site_summary'] = site_summary
         return record, manifest
 
 
@@ -605,6 +696,14 @@ def build_variants(scenarios=None, workers=None, include_hardlink=True):
             variants.append(Variant('small_batch', workers=3, hard_link=True))
     if 'fault_injection' in scenarios:
         variants.append(Variant('fault_injection', workers=1, hard_link=False, retry=2))
+    if 'strategy_compare' in scenarios:
+        for strategy in ('full', 'balanced', 'fast'):
+            variants.append(Variant('strategy_compare', workers=1, hard_link=False, retry=1,
+                                    strategy=strategy, multi_site=True))
+    if 'cache_rounds' in scenarios:
+        for mode in ('disabled', 'cold', 'hot'):
+            variants.append(Variant('cache_rounds', workers=1, hard_link=False, retry=1,
+                                    cache_mode=mode))
     return variants
 
 
@@ -644,6 +743,24 @@ def render_summary(records):
             f"| {scenario} | {worker_count} | {'是' if hard_link else '否'} "
             f"| {len(durations)} | {statistics.median(durations):.3f} |"
         )
+    site_records = [record for record in records if record.get('site_summary')]
+    if site_records:
+        lines += [
+            '',
+            '## 站点汇总（策略与缓存场景）',
+            '',
+            '| 场景 | 配置 | 站点 | 成功率 | 均耗时ms | 字段贡献 | 补抓 | 缓存命中/未命中 |',
+            '| --- | --- | --- | ---: | ---: | ---: | ---: | --- |',
+        ]
+        for record in site_records:
+            label = record.get('strategy') or record.get('cache_mode') or ''
+            for site, info in sorted((record.get('site_summary') or {}).items()):
+                lines.append(
+                    f"| {record['scenario']} | {label} | {site} "
+                    f"| {info['success_rate']:.0%} | {info['avg_elapsed_ms']:.3f} "
+                    f"| {info['field_contribution']} | {info['supplements']} "
+                    f"| {info['cache_hits']}/{info['cache_misses']} |"
+                )
     return '\n'.join(lines)
 
 
@@ -662,15 +779,33 @@ def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None
     manifests_dir.mkdir(parents=True, exist_ok=True)
 
     records = []
-    for variant in variants:
-        for _ in range(warmup):
-            _run_variant(variant, 0, versions)
-        for index in range(1, repeat + 1):
-            record, manifest = _run_variant(variant, index, versions)
-            manifest_path = manifests_dir / f"{record['run_id']}.json"
-            manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
-            manifest_path.write_text(manifest_text, encoding='utf-8')
-            records.append(record)
+    cache_states = {}
+    temp_cache_dirs = []
+    try:
+        for variant in variants:
+            for _ in range(warmup):
+                _run_variant(variant, 0, versions)
+            for index in range(1, repeat + 1):
+                state_dir = None
+                if variant.scenario == 'cache_rounds':
+                    if variant.cache_mode == 'cold':
+                        state_dir = Path(tempfile.mkdtemp(prefix='javsp_bench_cache_'))
+                        temp_cache_dirs.append(state_dir)
+                        cache_states[index] = state_dir
+                    elif variant.cache_mode == 'hot':
+                        state_dir = cache_states.get(index)
+                        if state_dir is None:
+                            state_dir = Path(tempfile.mkdtemp(prefix='javsp_bench_cache_'))
+                            temp_cache_dirs.append(state_dir)
+                            cache_states[index] = state_dir
+                record, manifest = _run_variant(variant, index, versions, state_dir=state_dir)
+                manifest_path = manifests_dir / f"{record['run_id']}.json"
+                manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
+                manifest_path.write_text(manifest_text, encoding='utf-8')
+                records.append(record)
+    finally:
+        for path in temp_cache_dirs:
+            shutil.rmtree(path, ignore_errors=True)
 
     record_file = out_path / 'records.jsonl'
     with open(record_file, 'w', encoding='utf-8') as f:

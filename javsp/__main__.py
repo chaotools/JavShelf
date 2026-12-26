@@ -245,6 +245,8 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None, strat
         if use_cache:
             cached = cache_store.site_get(cache_key)
             if cached:
+                if metrics is not None:
+                    metrics.record_cache(site_name, True)
                 kind = cached.get('kind')
                 if kind == 'ok':
                     for key, value in (cached.get('fields') or {}).items():
@@ -265,6 +267,8 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None, strat
                     emit('site_finished', cached_status, 1, time.perf_counter(),
                          cached.get('error_type'), cache_hit='hit')
                     return
+            if metrics is not None:
+                metrics.record_cache(site_name, False)
         if _crawler_is_disabled(site_name):
             _crawler_record(site_name, 'skipped')
             emit('site_finished', 'skipped', 0, None)
@@ -465,12 +469,14 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None, strat
         completed_names = set()
         tried = set()
 
-        def run_planned(names):
+        def run_planned(names, supplement=False):
             entries = []
             for name in names:
                 if name in tried:
                     continue
                 tried.add(name)
+                if supplement and metrics is not None:
+                    metrics.record_supplement(name)
                 info_obj = MovieInfo(movie)
                 site_infos[name] = info_obj
                 entries.append((name, info_obj))
@@ -509,7 +515,7 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None, strat
                 remaining, missing_required, metrics=metrics, static_order=plan.order)
             if not picks:
                 break
-            run_planned(list(picks))
+            run_planned(list(picks), supplement=True)
         # 均衡模式：再按缺少的简介、演员、封面、评分等字段补抓一次
         if plan.strategy == 'balanced' and time.monotonic() < deadline:
             available = available_fields()
@@ -519,7 +525,7 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None, strat
                 picks = crawl_strategy.select_supplemental(
                     remaining, missing_optional, metrics=metrics, static_order=plan.order)
                 if picks:
-                    run_planned(list(picks))
+                    run_planned(list(picks), supplement=True)
 
         all_info = {}
         for name in plan.order:
@@ -1654,6 +1660,7 @@ def RunNormalMode(all_movies, events=None):
         failed_count = total - len(return_movies)
         logger.info(f'整理结束: 成功 {len(return_movies)} 部, 失败 {failed_count} 部')
         log_crawler_stats()
+        crawl_strategy.log_site_summary(logger)
         succeeded = len(return_movies)
         if failed_count == 0:
             run_status = 'succeeded'
