@@ -532,6 +532,119 @@ class CacheStore:
                 return False
             raise
 
+    # ---------- 译文缓存 ----------
+
+    def translation_get(self, cache_key):
+        if not cache_key:
+            return None
+        if self.force_refresh:
+            self._bump('translation_miss')
+            return None
+        try:
+            conn = self.db.connection()
+            row = conn.execute(
+                'SELECT data_version, source_text, translated_text, quality_flag, payload, expires_at '
+                'FROM translations WHERE cache_key = ?', (cache_key,)).fetchone()
+        except Exception as e:
+            if self._is_db_error(e):
+                self._handle_db_error('读取译文缓存', e)
+                return None
+            raise
+        if row is None:
+            self._bump('translation_miss')
+            return None
+        if int(row['data_version'] or 0) != CACHE_DATA_VERSION or not row['translated_text']:
+            self._delete_translation_row(cache_key)
+            self._bump('translation_miss')
+            return None
+        now = self.now()
+        if row['expires_at'] is not None and float(row['expires_at']) <= now:
+            self._bump('translation_miss')
+            return None
+        payload = {}
+        if row['payload']:
+            try:
+                payload = json.loads(row['payload'])
+            except (TypeError, ValueError):
+                self._delete_translation_row(cache_key)
+                self._bump('translation_miss')
+                return None
+            if not isinstance(payload, dict):
+                self._delete_translation_row(cache_key)
+                self._bump('translation_miss')
+                return None
+        result = copy.deepcopy(payload)
+        result['trans'] = row['translated_text']
+        if row['quality_flag'] is not None:
+            result['quality_flag'] = row['quality_flag']
+        try:
+            with self.db.write() as writer:
+                writer.execute(
+                    'UPDATE translations SET last_used_at = ? WHERE cache_key = ?',
+                    (int(now), cache_key))
+        except Exception as e:
+            if self._is_db_error(e):
+                self._handle_db_error('更新译文缓存访问时间', e)
+            else:
+                raise
+        self._bump('translation_hit')
+        return result
+
+    def translation_put(self, cache_key, source_text, result, quality_flag=None):
+        if not cache_key or not isinstance(result, dict):
+            return False
+        translated = result.get('trans')
+        if not isinstance(translated, str) or not translated.strip():
+            return False
+        if 'error' in result:
+            return False
+        flag = quality_flag if quality_flag is not None else result.get('quality_flag')
+        extras = {k: v for k, v in result.items() if k not in ('trans', 'quality_flag')}
+        now = self.now()
+        try:
+            payload_text = json.dumps(extras, ensure_ascii=False, separators=(',', ':'), default=str)
+            with self.db.write() as writer:
+                writer.execute(
+                    'INSERT OR REPLACE INTO translations '
+                    '(cache_key, data_version, source_text, translated_text, quality_flag, '
+                    ' created_at, expires_at, last_used_at, payload) '
+                    'VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)',
+                    (cache_key, CACHE_DATA_VERSION, str(source_text), translated, flag,
+                     int(now), int(now), payload_text))
+        except Exception as e:
+            if self._is_db_error(e):
+                self._handle_db_error('写入译文缓存', e)
+                return False
+            raise
+        self._bump('translation_write')
+        self._evict_if_needed()
+        return True
+
+    def _delete_translation_row(self, cache_key):
+        try:
+            with self.db.write() as writer:
+                writer.execute('DELETE FROM translations WHERE cache_key = ?', (cache_key,))
+        except Exception as e:
+            if self._is_db_error(e):
+                self._handle_db_error('清理译文缓存', e)
+            else:
+                raise
+
+    def refresh_translation(self, cache_key) -> bool:
+        """删除指定译文缓存项，下次重新翻译。"""
+        if not cache_key:
+            return False
+        try:
+            with self.db.write() as writer:
+                cursor = writer.execute(
+                    'DELETE FROM translations WHERE cache_key = ?', (cache_key,))
+                return cursor.rowcount > 0
+        except Exception as e:
+            if self._is_db_error(e):
+                self._handle_db_error('刷新译文缓存', e)
+                return False
+            raise
+
     # ---------- 容量、清理与统计 ----------
 
     def usage_bytes(self) -> int:

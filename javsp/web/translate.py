@@ -22,6 +22,7 @@ __all__ = ['translate', 'translate_movie_info']
 from javsp.config import BaiduTranslateEngine, BingTranslateEngine, Cfg, ClaudeTranslateEngine, GoogleTranslateEngine, OpenAITranslateEngine, SakuraTranslateEngine, TranslateEngine
 from javsp.datatype import MovieInfo
 from javsp.web.base import read_proxy
+from javsp.services import translation as translation_service
 
 
 logger = logging.getLogger(__name__)
@@ -136,7 +137,8 @@ def _translate_one_actress(name: str, engine) -> str:
         return curated
 
     def _ask(prompt):
-        result = translate(name, engine, prompt=prompt)
+        with translation_service.translation_context(field='actress_name'):
+            result = translate(name, engine, prompt=prompt)
         if 'trans' not in result:
             raise RuntimeError(result.get('error', '未知翻译错误'))
         return _clean_name_translation(result['trans'])
@@ -234,7 +236,8 @@ def translate_movie_info(info: MovieInfo):
     """根据配置翻译影片信息（翻译失败时保留原文，不阻断整理流程）"""
     # 翻译标题（javdb 等站点也可能预先给出原始标题 ori_title，不能据此判断已翻译）
     if info.title and Cfg().translator.fields.title:
-        result = translate(info.title, Cfg().translator.engine, info.actress)
+        with translation_service.translation_context(field='title', context=list(info.actress or [])):
+            result = translate(info.title, Cfg().translator.engine, info.actress)
         if result.get('trans'):
             if not info.ori_title:
                 info.ori_title = info.title
@@ -248,7 +251,8 @@ def translate_movie_info(info: MovieInfo):
             logger.warning('翻译标题时出错，保留原文: ' + result.get('error', '翻译结果为空'))
     # 翻译简介
     if info.plot and Cfg().translator.fields.plot:
-        result = translate(info.plot, Cfg().translator.engine, info.actress)
+        with translation_service.translation_context(field='plot', context=list(info.actress or [])):
+            result = translate(info.plot, Cfg().translator.engine, info.actress)
         if result.get('trans'):
             # 只有翻译过plot的影片才可能需要ori_plot属性，因此在运行时动态添加，而不添加到类型定义里
             setattr(info, 'ori_plot', info.plot)
@@ -276,13 +280,29 @@ def translate(texts, engine: Union[
         None
     ], actress=[], prompt=None):
     """
-    翻译入口：对错误进行处理并且统一返回格式
+    翻译入口（带缓存与并发请求合并）：对错误进行处理并且统一返回格式
 
     Returns:
         dict: 翻译正常: {'trans': '译文', 'orig_break':['原句1', ...], 'trans_break': ['译句1', ...]}
               仅在能判断分句时有breaks字段，子句末尾可能有换行符\n
               翻译出错: {'error': 'baidu: 54000: PARAM_FROM_TO_OR_Q_EMPTY'}
     """
+    if engine is None:
+        return {'trans': texts}
+    return translation_service.translate_cached(
+        texts, engine, actress=actress, prompt=prompt,
+        dispatch=lambda: _translate_engine(texts, engine, actress, prompt))
+
+
+def _translate_engine(texts, engine: Union[
+        BaiduTranslateEngine,
+        BingTranslateEngine,
+        ClaudeTranslateEngine,
+        OpenAITranslateEngine,
+        SakuraTranslateEngine,
+        None
+    ], actress=[], prompt=None):
+    """实际调用各翻译引擎，统一返回格式。"""
     rtn = {}
     err_msg = ''
     if engine is None:

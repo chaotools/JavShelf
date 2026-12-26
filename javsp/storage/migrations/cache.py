@@ -54,7 +54,13 @@ def migrate_v2_image_digest(conn):
     conn.execute('ALTER TABLE image_index ADD COLUMN content_digest TEXT')
 
 
+def migrate_v3_translation_payload(conn):
+    """译文缓存增加附加字段（断句等）的 JSON 载荷列。"""
+    conn.execute('ALTER TABLE translations ADD COLUMN payload TEXT')
+
+
 MIGRATIONS = {
     1: migrate_v1_initial,
     2: migrate_v2_image_digest,
+    3: migrate_v3_translation_payload,
 }
