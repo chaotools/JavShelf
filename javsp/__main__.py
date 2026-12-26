@@ -149,6 +149,7 @@ from javsp.lib import resource_path
 from javsp.core import events as event_mod
 from javsp.storage import db as storage_db
 from javsp.storage import cache as storage_cache
+from javsp.crawler import strategy as crawl_strategy
 from javsp.nfo import write_nfo, write_movie_json, _atomic_write_text
 from javsp.file import *
 from javsp.func import *
@@ -185,16 +186,18 @@ def import_crawlers():
 
 
 # 爬虫是IO密集型任务，可以通过多线程提升效率
-def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
-    """使用多线程抓取不同网站的数据"""
+def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None, strategy_metrics=None):
+    """使用多线程抓取不同网站的数据（支持 full/balanced/fast 策略与共享截止时间）"""
     if events is None:
         events = getattr(movie, '_event_log', None)
     cache_store = cache if cache is not None else storage_cache.current_cache()
+    metrics = strategy_metrics if strategy_metrics is not None else crawl_strategy.global_metrics()
     active = threading.Event()
     active.set()
 
-    def _emit_site(event_name, site_name, status, attempt, started_at, error_type=None, cache_hit=None):
-        if events is None or not active.is_set():
+    def _emit_site(active_event, event_name, site_name, status, attempt, started_at,
+                   error_type=None, cache_hit=None):
+        if events is None or active_event is None or not active_event.is_set():
             return
         elapsed = None if started_at is None else (time.perf_counter() - started_at) * 1000.0
         event_mod.emit_site(events, movie, site_name, event_name, status, attempt, elapsed, error_type,
@@ -211,10 +214,33 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
             attempt = MovieInfo(template.dvdid)
         return attempt
 
-    def wrapper(parser, info: MovieInfo, retry, site=None, cache_key=None):
+    def _record_metrics(site_name, outcome, started_at, info_obj=None):
+        if metrics is None:
+            return
+        try:
+            elapsed_ms = None
+            if started_at is not None:
+                elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+            fields = None
+            if outcome == 'success' and info_obj is not None:
+                fields = {
+                    key for key, value in vars(info_obj).items()
+                    if key != 'success' and value not in (None, '', [], {})
+                }
+            metrics.record(site_name, outcome, elapsed_ms=elapsed_ms, fields=fields)
+        except Exception:
+            pass
+
+    def wrapper(parser, info: MovieInfo, retry, site=None, cache_key=None, wave_active=None):
         """对抓取器函数进行包装，便于更新提示信息和自动重试"""
         crawler_name = threading.current_thread().name
         site_name = site or crawler_name
+        active_event = wave_active if wave_active is not None else active
+
+        def emit(event_name, status, attempt, started_at, error_type=None, cache_hit=None):
+            _emit_site(active_event, event_name, site_name, status, attempt, started_at,
+                       error_type, cache_hit)
+
         use_cache = cache_store is not None and bool(cache_key)
         if use_cache:
             cached = cache_store.site_get(cache_key)
@@ -227,26 +253,25 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
                     _crawler_success(site_name)
                     if isinstance(tqdm_bar, tqdm):
                         tqdm_bar.set_description(f'{crawler_name}: 缓存命中')
-                    _emit_site('site_finished', site_name, 'success', 1, time.perf_counter(),
-                               cache_hit='hit')
+                    emit('site_finished', 'success', 1, time.perf_counter(), cache_hit='hit')
                     return
                 if kind == 'not_found':
                     _crawler_success(site_name, 'not_found')
-                    _emit_site('site_finished', site_name, 'not_found', 1, time.perf_counter(),
-                               cache_hit='hit')
+                    emit('site_finished', 'not_found', 1, time.perf_counter(), cache_hit='hit')
                     return
                 if kind == 'error':
                     cached_status = cached.get('status') or 'network_error'
                     _crawler_failure(site_name, cached_status)
-                    _emit_site('site_finished', site_name, cached_status, 1, time.perf_counter(),
-                               cached.get('error_type'), cache_hit='hit')
+                    emit('site_finished', cached_status, 1, time.perf_counter(),
+                         cached.get('error_type'), cache_hit='hit')
                     return
         if _crawler_is_disabled(site_name):
             _crawler_record(site_name, 'skipped')
-            _emit_site('site_finished', site_name, 'skipped', 0, None)
+            emit('site_finished', 'skipped', 0, None)
             return
         cache_label = 'miss' if use_cache else None
         attempts = max(1, int(retry))
+        site_started = time.perf_counter()
         for cnt in range(attempts):
             attempt_no = cnt + 1
             attempt_started = time.perf_counter()
@@ -259,34 +284,37 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
                 logger.debug(f"{crawler_name}: 抓取成功: '{movie_id}': '{info.url}'")
                 setattr(info, 'success', True)
                 _crawler_success(site_name)
+                _record_metrics(site_name, 'success', site_started, info)
                 if isinstance(tqdm_bar, tqdm):
                     tqdm_bar.set_description(f'{crawler_name}: 抓取完成')
                 if use_cache:
                     cache_store.site_put(cache_key, 'ok', storage_cache.site_fields_from_info(info))
-                _emit_site('site_finished', site_name, 'success', attempt_no, attempt_started,
-                           cache_hit=cache_label)
+                emit('site_finished', 'success', attempt_no, attempt_started, cache_hit=cache_label)
                 break
             except MovieNotFoundError as e:
                 logger.debug(e)
                 _crawler_success(site_name, 'not_found')
+                _record_metrics(site_name, 'not_found', site_started)
                 if use_cache:
                     cache_store.site_put(cache_key, 'not_found')
-                _emit_site('site_finished', site_name, 'not_found', attempt_no, attempt_started,
-                           type(e).__name__, cache_hit=cache_label)
+                emit('site_finished', 'not_found', attempt_no, attempt_started,
+                     type(e).__name__, cache_hit=cache_label)
                 break
             except MovieDuplicateError as e:
                 logger.exception(e)
                 _crawler_success(site_name, 'duplicate')
-                _emit_site('site_finished', site_name, 'duplicate', attempt_no, attempt_started, type(e).__name__)
+                _record_metrics(site_name, 'duplicate', site_started)
+                emit('site_finished', 'duplicate', attempt_no, attempt_started, type(e).__name__)
                 break
             except (SiteBlocked, SitePermissionError, CredentialError) as e:
                 logger.error(e)
                 _crawler_failure(site_name, 'blocked')
+                _record_metrics(site_name, 'blocked', site_started)
                 if use_cache:
                     cache_store.site_put(cache_key, 'error', status='blocked',
                                          error_type=type(e).__name__)
-                _emit_site('site_finished', site_name, 'blocked', attempt_no, attempt_started,
-                           type(e).__name__, cache_hit=cache_label)
+                emit('site_finished', 'blocked', attempt_no, attempt_started,
+                     type(e).__name__, cache_hit=cache_label)
                 break
             except requests.exceptions.RequestException as e:
                 logger.debug(f'{crawler_name}: 网络错误，正在重试 ({cnt+1}/{attempts}): \n{repr(e)}')
@@ -294,30 +322,21 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
                     tqdm_bar.set_description(f'{crawler_name}: 网络错误，正在重试')
                 if cnt + 1 >= attempts:
                     _crawler_failure(site_name, 'network_error')
+                    _record_metrics(site_name, 'network_error', site_started)
                     if use_cache:
                         cache_store.site_put(cache_key, 'error', status='network_error',
                                              error_type=type(e).__name__)
-                    _emit_site('site_finished', site_name, 'network_error', attempt_no, attempt_started,
-                               type(e).__name__, cache_hit=cache_label)
+                    emit('site_finished', 'network_error', attempt_no, attempt_started,
+                         type(e).__name__, cache_hit=cache_label)
                 else:
-                    _emit_site('site_retry', site_name, 'retry', attempt_no, attempt_started, type(e).__name__)
+                    emit('site_retry', 'retry', attempt_no, attempt_started, type(e).__name__)
             except Exception as e:
                 logger.exception(e)
                 _crawler_record(site_name, 'error')
-                _emit_site('site_finished', site_name, 'error', attempt_no, attempt_started, type(e).__name__)
+                _record_metrics(site_name, 'error', site_started)
+                emit('site_finished', 'error', attempt_no, attempt_started, type(e).__name__)
                 break
 
-    # 根据影片的数据源获取对应的抓取器
-    crawler_mods: List[CrawlerID] = Cfg().crawler.selection[movie.data_src]
-
-    all_info = {i.value: MovieInfo(movie) for i in crawler_mods}
-    # 番号为cid但同时也有有效的dvdid时，也尝试使用普通模式进行抓取
-    if movie.data_src == 'cid' and movie.dvdid:
-        crawler_mods = crawler_mods + Cfg().crawler.selection.normal
-        for i in all_info.values():
-            i.dvdid = None
-        for i in Cfg().crawler.selection.normal:
-            all_info[i.value] = MovieInfo(movie.dvdid)
     def _cache_key_for(site_name, info_obj, mod_obj):
         if cache_store is None:
             return None
@@ -334,65 +353,179 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
         except Exception:
             return None
 
-    thread_pool = []
-    for mod_partial, info in all_info.items():
-        mod = f"javsp.web.{mod_partial}"
+    def _resolve_site(site_name):
+        mod = f'javsp.web.{site_name}'
         mod_obj = sys.modules.get(mod)
         if mod_obj is None or not hasattr(mod_obj, 'parse_data'):
             logger.warning(f'抓取器模块无效或加载失败: {mod}')
-            continue
+            return None
         parser = getattr(mod_obj, 'parse_clean_data', None) or getattr(mod_obj, 'parse_data')
-        cache_key = _cache_key_for(mod_partial, info, mod_obj)
-        # 将all_info中的info实例传递给parser，parser抓取完成后，info实例的值已经完成更新
-        # TODO: 抓取器如果带有parse_data_raw，说明它已经自行进行了重试处理，此时将重试次数设置为1
-        if hasattr(mod_obj, 'parse_data_raw'):
-            th = threading.Thread(target=wrapper, name=mod,
-                                  args=(parser, info, 1, mod_partial, cache_key), daemon=True)
-        else:
-            th = threading.Thread(target=wrapper, name=mod,
-                                  args=(parser, info, Cfg().network.retry, mod_partial, cache_key),
-                                  daemon=True)
-        th.start()
-        thread_pool.append((th, mod_partial))
-    # 等待所有线程结束：整部影片共用一个截止时间，超时线程的结果不进入本轮汇总
+        return mod_obj, parser, mod
+
+    def _run_wave(entries, deadline):
+        """并发运行一批站点，共享截止时间；返回(已完成站点, 已启动站点)"""
+        wave_active = threading.Event()
+        wave_active.set()
+        threads = []
+        for site_name, info_obj in entries:
+            resolved = _resolve_site(site_name)
+            if resolved is None:
+                continue
+            mod_obj, parser, mod = resolved
+            cache_key = _cache_key_for(site_name, info_obj, mod_obj)
+            # 抓取器带有 parse_data_raw 时已自行重试，重试次数设为 1
+            retries = 1 if hasattr(mod_obj, 'parse_data_raw') else Cfg().network.retry
+            thread = threading.Thread(
+                target=wrapper, name=mod,
+                args=(parser, info_obj, retries, site_name, cache_key, wave_active),
+                daemon=True)
+            thread.start()
+            threads.append((thread, site_name))
+        for thread, _ in threads:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                thread.join(timeout=remaining)
+        wave_active.clear()  # 超时后仍在运行的线程不再追加本轮事件
+        completed = []
+        started = []
+        for thread, site_name in threads:
+            started.append(site_name)
+            if thread.is_alive():
+                logger.debug(f'{site_name}: 抓取超时，忽略其未完成的结果')
+            else:
+                completed.append(site_name)
+        return completed, started
+
+    # 根据影片的数据源获取对应的抓取器
+    crawler_mods: List[CrawlerID] = Cfg().crawler.selection[movie.data_src]
+    site_names = []
+    for item in crawler_mods:
+        name = getattr(item, 'value', str(item))
+        if name not in site_names:
+            site_names.append(name)
+    configured_strategy = crawl_strategy.normalize_strategy(
+        getattr(Cfg().crawler, 'strategy', crawl_strategy.DEFAULT_STRATEGY))
+    plan = crawl_strategy.build_plan(
+        site_names, configured_strategy, metrics=metrics, id_type=movie.data_src)
     attempts = max(1, int(Cfg().network.retry))
     timeout = attempts * Cfg().network.timeout.total_seconds()
     deadline = time.monotonic() + timeout
-    for th, _ in thread_pool:
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            th.join(timeout=remaining)
-    active.clear()  # 超时后仍在运行的线程不再追加本轮事件
-    for th, name in thread_pool:
-        if th.is_alive():
-            all_info.pop(name, None)
-            logger.debug(f'{name}: 抓取超时，忽略其未完成的结果')
-    # 根据抓取结果更新影片类型判定（只统计成功完成、编号匹配且有有效标题的结果）
-    if movie.data_src == 'cid' and movie.dvdid:
-        cid_names = [i.value for i in Cfg().crawler.selection[movie.data_src]]
-        normal_names = [i.value for i in Cfg().crawler.selection.normal]
-        requested_cid = str(movie.cid or '').strip().lower()
 
-        def _cid_result_ok(name):
-            info_obj = all_info.get(name)
-            if info_obj is None or not hasattr(info_obj, 'success'):
-                return False
-            if not (getattr(info_obj, 'title', None) or '').strip():
-                return False
-            found_cid = getattr(info_obj, 'cid', None)
-            if found_cid and str(found_cid).strip().lower() != requested_cid:
-                return False
-            return True
+    if plan.strategy == 'full':
+        all_info = {getattr(i, 'value', str(i)): MovieInfo(movie) for i in crawler_mods}
+        # 番号为cid但同时也有有效的dvdid时，也尝试使用普通模式进行抓取
+        if movie.data_src == 'cid' and movie.dvdid:
+            crawler_mods = crawler_mods + Cfg().crawler.selection.normal
+            for item in all_info.values():
+                item.dvdid = None
+            for item in Cfg().crawler.selection.normal:
+                all_info[getattr(item, 'value', str(item))] = MovieInfo(movie.dvdid)
+        completed, started = _run_wave(list(all_info.items()), deadline)
+        completed_set = set(completed)
+        started_set = set(started)
+        for name in list(all_info):
+            if name in started_set and name not in completed_set:
+                all_info.pop(name, None)
+        # 根据抓取结果更新影片类型判定（只统计成功完成、编号匹配且有有效标题的结果）
+        if movie.data_src == 'cid' and movie.dvdid:
+            cid_names = [getattr(i, 'value', str(i)) for i in Cfg().crawler.selection[movie.data_src]]
+            normal_names = [getattr(i, 'value', str(i)) for i in Cfg().crawler.selection.normal]
+            requested_cid = str(movie.cid or '').strip().lower()
 
-        cid_success = any(_cid_result_ok(name) for name in cid_names)
-        if cid_success:
-            movie.dvdid = None
-            all_info = {k: v for k, v in all_info.items() if k in cid_names}
-        else:
-            logger.debug(f'自动更正影片数据源类型: {movie.dvdid} ({movie.cid}): normal')
-            movie.data_src = 'normal'
-            movie.cid = None
-            all_info = {k: v for k, v in all_info.items() if k in normal_names}
+            def _cid_result_ok(name):
+                info_obj = all_info.get(name)
+                if info_obj is None or not hasattr(info_obj, 'success'):
+                    return False
+                if not (getattr(info_obj, 'title', None) or '').strip():
+                    return False
+                found_cid = getattr(info_obj, 'cid', None)
+                if found_cid and str(found_cid).strip().lower() != requested_cid:
+                    return False
+                return True
+
+            cid_success = any(_cid_result_ok(name) for name in cid_names)
+            if cid_success:
+                movie.dvdid = None
+                all_info = {k: v for k, v in all_info.items() if k in cid_names}
+            else:
+                logger.debug(f'自动更正影片数据源类型: {movie.dvdid} ({movie.cid}): normal')
+                movie.data_src = 'normal'
+                movie.cid = None
+                all_info = {k: v for k, v in all_info.items() if k in normal_names}
+    else:
+        # 普通编号的 fast / balanced 分阶段抓取：所有阶段共享整片截止时间
+        required_fields = [getattr(field, 'value', str(field))
+                           for field in Cfg().crawler.required_keys]
+        target_fields = list(required_fields)
+        if plan.strategy == 'balanced':
+            for field in crawl_strategy.BALANCED_OPTIONAL_FIELDS:
+                if field not in target_fields:
+                    target_fields.append(field)
+        site_infos = {}
+        completed_names = set()
+        tried = set()
+
+        def run_planned(names):
+            entries = []
+            for name in names:
+                if name in tried:
+                    continue
+                tried.add(name)
+                info_obj = MovieInfo(movie)
+                site_infos[name] = info_obj
+                entries.append((name, info_obj))
+            if not entries:
+                return
+            completed, _ = _run_wave(entries, deadline)
+            completed_names.update(completed)
+
+        def available_fields():
+            fields = set()
+            for name in plan.order:
+                if name not in completed_names:
+                    continue
+                info_obj = site_infos.get(name)
+                if info_obj is None or not hasattr(info_obj, 'success'):
+                    continue
+                for field in target_fields:
+                    if getattr(info_obj, field, None):
+                        fields.add(field)
+            return fields
+
+        def remaining_sites():
+            return [name for name in plan.order if name not in tried]
+
+        run_planned(list(plan.primary))
+        # 必要字段缺失：继续按缺失字段补抓，直到补齐、无候选或截止时间用尽
+        while time.monotonic() < deadline:
+            available = available_fields()
+            missing_required = [field for field in required_fields if field not in available]
+            if not missing_required:
+                break
+            remaining = remaining_sites()
+            if not remaining:
+                break
+            picks = crawl_strategy.select_supplemental(
+                remaining, missing_required, metrics=metrics, static_order=plan.order)
+            if not picks:
+                break
+            run_planned(list(picks))
+        # 均衡模式：再按缺少的简介、演员、封面、评分等字段补抓一次
+        if plan.strategy == 'balanced' and time.monotonic() < deadline:
+            available = available_fields()
+            missing_optional = [field for field in target_fields if field not in available]
+            remaining = remaining_sites()
+            if missing_optional and remaining:
+                picks = crawl_strategy.select_supplemental(
+                    remaining, missing_optional, metrics=metrics, static_order=plan.order)
+                if picks:
+                    run_planned(list(picks))
+
+        all_info = {}
+        for name in plan.order:
+            if name in completed_names and name in site_infos:
+                all_info[name] = site_infos[name]
+
     # 删除抓取失败的站点对应的数据（先把各站点原始数据保存到movie上，供 movie.json 使用）
     raw_sources = {}
     for name, info_obj in all_info.items():
@@ -405,7 +538,7 @@ def parallel_crawler(movie: Movie, tqdm_bar=None, events=None, cache=None):
             data[key] = copy.deepcopy(value)
         raw_sources[name] = {'success': hasattr(info_obj, 'success'), **data}
     movie.crawler_sources = raw_sources
-    all_info = {k:v for k,v in all_info.items() if hasattr(v, 'success')}
+    all_info = {k: v for k, v in all_info.items() if hasattr(v, 'success')}
     for info in all_info.values():
         del info.success
     return all_info

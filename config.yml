@@ -47,6 +47,8 @@ crawler:
     cid: [fanza]
     getchu: [dl_getchu]
     gyutto: [gyutto]
+  # 抓取策略：full 精细（默认，沿用全部可用站点）/ balanced 均衡（少量主站点 + 按缺字段补抓）/ fast 极速（必要字段优先）
+  strategy: full
   # 爬虫至少要获取到哪些字段才可以视为抓取成功？
   required_keys: [cover, title]
   # 努力爬取更准确更丰富的信息（会略微增加部分站点的爬取耗时）

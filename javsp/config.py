@@ -115,6 +115,7 @@ class UseJavDBCover(str, Enum):
 
 class Crawler(BaseConfig):
     selection: CrawlerSelect
+    strategy: Literal['fast', 'balanced', 'full'] = 'full'
     required_keys: list[MovieInfoField]
     hardworking: bool
     respect_site_avid: bool
