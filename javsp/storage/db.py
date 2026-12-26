@@ -421,6 +421,18 @@ def open_library_database(storage_config=None, state_dir=None) -> Database:
     return Database('library', base / DATABASE_FILES['library'])
 
 
+def prepare_library_database(storage_config=None, state_dir=None) -> Database:
+    """准备持久任务库；不可用或损坏时抛出 DatabaseError，由维护入口明确拒绝继续。"""
+    library = open_library_database(storage_config, state_dir)
+    try:
+        library.prepare()
+    except DatabaseError:
+        library.close()
+        raise
+    logger.debug('任务数据库就绪: %s', library.path)
+    return library
+
+
 def prepare_cache_database(storage_config=None, state_dir=None):
     """按配置准备缓存库。
 

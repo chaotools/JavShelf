@@ -4,10 +4,12 @@
 已发布的脚本只增不改。迁移函数接收一个处于事务中的 sqlite3.Connection。
 """
 from javsp.storage.migrations.cache import MIGRATIONS as CACHE_MIGRATIONS
+from javsp.storage.migrations.library import MIGRATIONS as _LIBRARY_MIGRATIONS
 
-LIBRARY_MIGRATIONS: dict = {}
+LIBRARY_MIGRATIONS: dict = dict(_LIBRARY_MIGRATIONS)
 
 CACHE_LATEST_VERSION = max(CACHE_MIGRATIONS)
+LIBRARY_LATEST_VERSION = max(LIBRARY_MIGRATIONS)
 
 _REGISTRY = {
     'cache': CACHE_MIGRATIONS,

@@ -19,7 +19,11 @@ from PIL import Image
 from javsp import __main__ as main
 from javsp.config import Cfg, CrawlerID
 from javsp.storage import db as storage_db
-from javsp.storage.migrations import CACHE_LATEST_VERSION, CACHE_MIGRATIONS
+from javsp.storage.migrations import (
+    CACHE_LATEST_VERSION,
+    CACHE_MIGRATIONS,
+    LIBRARY_LATEST_VERSION,
+)
 
 
 def _insert_site_cache(conn, key, value='{"ok": true}'):
@@ -329,7 +333,11 @@ def test_cache_rebuild_and_library_is_separate(tmp_path):
 
     library = storage_db.Database('library', library_path)
     library.prepare()
-    assert library.user_version() == 0
+    assert library.user_version() == LIBRARY_LATEST_VERSION
+    # B 阶段已为持久任务库实现完整结构迁移
+    tables = {row[0] for row in library.connection().execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {'works', 'items', 'parts', 'plans', 'runs', 'jobs', 'actions', 'events'} <= tables
     with pytest.raises(storage_db.DatabaseError):
         library.rebuild()
     library.close()
