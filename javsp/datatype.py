@@ -13,6 +13,26 @@ from javsp.lib import resource_path, detect_special_attr
 logger = logging.getLogger(__name__)
 filemove_logger = logging.getLogger('filemove')
 
+
+def rollback_moved_files(moved, use_hardlink: bool):
+    """回滚(源路径, 已移动目标路径)列表；源路径被新文件占用时保留两份内容，返回冲突说明"""
+    conflicts = []
+    for src, dst in reversed(list(moved)):
+        if not os.path.exists(dst):
+            continue
+        try:
+            if use_hardlink:
+                os.remove(dst)
+            else:
+                if os.path.exists(src):
+                    conflicts.append(f'文件保留在 "{dst}"（源路径 "{src}" 已出现同名文件）')
+                    continue
+                os.makedirs(os.path.dirname(os.path.abspath(src)), exist_ok=True)
+                shutil.move(dst, src)
+        except Exception as e:
+            conflicts.append(f'文件保留在 "{dst}"（恢复到 "{src}" 失败: {e}）')
+    return conflicts
+
 class MovieInfo:
     def __init__(self, dvdid: str = None, /, *, cid: str = None, from_file=None):
         """
@@ -224,19 +244,10 @@ class Movie:
                 moved.append((src, os.path.abspath(dst)))
                 new_paths.append(dst)
         except Exception:
-            # 中途失败时回滚已移动的分片
-            failed_rollback = []
-            for src, abs_dst in reversed(moved):
-                try:
-                    if use_hardlink:
-                        os.remove(abs_dst)
-                    else:
-                        shutil.move(abs_dst, src)
-                except Exception as e:
-                    failed_rollback.append((src, abs_dst, e))
-            if failed_rollback:
-                detail = '; '.join(f'"{s}" <- "{d}" 失败: {e}' for s, d, e in failed_rollback)
-                logger.error(f'移动失败后回滚不完整，请手动核对以下文件: {detail}')
+            # 中途失败时回滚已移动的分片；源位置被占用时保留两份内容
+            conflicts = rollback_moved_files(moved, use_hardlink)
+            if conflicts:
+                logger.error('移动失败后回滚不完整，请手动核对以下文件: ' + '; '.join(conflicts))
             raise
         self.new_paths = new_paths
         # 源目录清理由上层在元数据提交并验证全部完成后再执行

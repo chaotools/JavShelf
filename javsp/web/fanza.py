@@ -98,9 +98,9 @@ def parse_data(movie: MovieInfo):
                 logger.debug(f"不知道怎么解析 fanza {d['type']} 的页面: {d['url']}")
                 continue
             parse_func = globals()[func_name]
-            r = request.get(d['url'])
-            html = resp2html_wrapper(r)
             try:
+                r = request.get(d['url'])
+                html = resp2html_wrapper(r)
                 candidate = MovieInfo(cid=requested_cid)
                 parse_func(candidate, html)
                 if (candidate.cid or '').strip().lower() != (requested_cid or '').strip().lower():

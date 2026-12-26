@@ -53,14 +53,14 @@ def process(root):
 
 
 def block_publish(monkeypatch, filename):
-    replace = os.replace
+    publish = main._publish_file_no_overwrite
 
     def guarded(src, dst):
         if Path(dst).name == filename and '.javsp_stage_' not in str(dst):
             raise PermissionError('simulated destination in use')
-        return replace(src, dst)
+        return publish(src, dst)
 
-    monkeypatch.setattr(os, 'replace', guarded)
+    monkeypatch.setattr(main, '_publish_file_no_overwrite', guarded)
 
 
 @pytest.mark.parametrize('nested, hardlink', [(False, False), (True, True), (True, False)])

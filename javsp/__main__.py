@@ -144,11 +144,11 @@ def setup_logging():
 
 
 from javsp.lib import resource_path
-from javsp.nfo import write_nfo, write_movie_json
+from javsp.nfo import write_nfo, write_movie_json, _atomic_write_text
 from javsp.file import *
 from javsp.func import *
 from javsp.image import *
-from javsp.datatype import Movie, MovieInfo
+from javsp.datatype import Movie, MovieInfo, rollback_moved_files
 from javsp.web.base import download
 from javsp.web.exceptions import *
 from javsp.web.translate import translate_movie_info
@@ -189,7 +189,8 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         if _crawler_is_disabled(site_name):
             _crawler_record(site_name, 'skipped')
             return
-        for cnt in range(retry):
+        attempts = max(1, int(retry))
+        for cnt in range(attempts):
             try:
                 parser(info)
                 movie_id = info.dvdid or info.cid
@@ -212,10 +213,10 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
                 _crawler_failure(site_name, 'blocked')
                 break
             except requests.exceptions.RequestException as e:
-                logger.debug(f'{crawler_name}: 网络错误，正在重试 ({cnt+1}/{retry}): \n{repr(e)}')
+                logger.debug(f'{crawler_name}: 网络错误，正在重试 ({cnt+1}/{attempts}): \n{repr(e)}')
                 if isinstance(tqdm_bar, tqdm):
                     tqdm_bar.set_description(f'{crawler_name}: 网络错误，正在重试')
-                if cnt + 1 >= retry:
+                if cnt + 1 >= attempts:
                     _crawler_failure(site_name, 'network_error')
             except Exception as e:
                 logger.exception(e)
@@ -250,7 +251,8 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
         th.start()
         thread_pool.append((th, mod_partial))
     # 等待所有线程结束：整部影片共用一个截止时间，超时线程的结果不进入本轮汇总
-    timeout = Cfg().network.retry * Cfg().network.timeout.total_seconds()
+    attempts = max(1, int(Cfg().network.retry))
+    timeout = attempts * Cfg().network.timeout.total_seconds()
     deadline = time.monotonic() + timeout
     for th, _ in thread_pool:
         remaining = deadline - time.monotonic()
@@ -637,11 +639,36 @@ def normalize_in_place_folder(movie: Movie):
         pass
 
 
+def _read_movie_json_sidecar(dirpath: str):
+    """读取并校验 movie.json，异常或根对象不是字典时记录警告并返回 None"""
+    path = os.path.join(dirpath, 'movie.json')
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception as e:
+        logger.warning(f'读取 movie.json 失败: {dirpath}: {e}')
+        return None
+    if not isinstance(data, dict):
+        logger.warning(f'movie.json 格式无效（根对象不是字典），已跳过: {dirpath}')
+        return None
+    return data
+
+
 def _actor_thumb_map_from_json(data):
     """根据 movie.json 构建 演员名 -> DMM 头像链接 的映射"""
-    src = data.get('sources') or {}
-    dmm = dict((src.get('jav321') or {}).get('actress_pics') or {})
-    for name, url in (data.get('actress_pics') or {}).items():
+    if not isinstance(data, dict):
+        return {}
+    src = data.get('sources')
+    if not isinstance(src, dict):
+        src = {}
+    jav321 = src.get('jav321')
+    dmm = {}
+    if isinstance(jav321, dict) and isinstance(jav321.get('actress_pics'), dict):
+        dmm = dict(jav321['actress_pics'])
+    actress_pics = data.get('actress_pics')
+    if not isinstance(actress_pics, dict):
+        actress_pics = {}
+    for name, url in actress_pics.items():
         if isinstance(url, str) and 'pics.dmm.co.jp' in url and name not in dmm:
             dmm[name] = url
     if not dmm:
@@ -653,11 +680,11 @@ def _actor_thumb_map_from_json(data):
         pics = site_data.get('actress_pics')
         if isinstance(pics, dict):
             for name, url in pics.items():
-                if url:
+                if isinstance(url, str) and url:
                     url_to_name.setdefault(url, name)
     result = dict(dmm)
     # 通过最终 actress_pics 里的中文名 -> 旧头像 URL -> 原始日文名 -> DMM 链接
-    for cn_name, url in (data.get('actress_pics') or {}).items():
+    for cn_name, url in actress_pics.items():
         if cn_name in result:
             continue
         jp_name = url_to_name.get(url)
@@ -689,8 +716,8 @@ def _update_actor_thumbs_in_nfo(nfo_file, thumb_map):
         return False
     out = etree.tostring(root, encoding='unicode', pretty_print=True,
                          doctype='<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>')
-    with open(nfo_file, 'wt', encoding='utf-8') as f:
-        f.write(out)
+    etree.fromstring(out.encode('utf-8'))  # 校验生成的 XML 可以正常解析
+    _atomic_write_text(nfo_file, out)
     return True
 
 
@@ -702,25 +729,26 @@ def update_actor_thumbs(root: str):
     for dirpath, dirnames, filenames in os.walk(root):
         if 'movie.json' not in filenames or 'movie.nfo' not in filenames:
             continue
+        data = _read_movie_json_sidecar(dirpath)
+        if data is None:
+            continue
         try:
-            with open(os.path.join(dirpath, 'movie.json'), encoding='utf-8') as f:
-                data = json.load(f)
+            thumb_map = _actor_thumb_map_from_json(data)
+            if not thumb_map:
+                skipped += 1
+                continue
+            matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
+            folder_id = matched.group(1) if matched else None
+            id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
+            if folder_id:
+                id_candidates.add(folder_id.upper())
+            if only_ids and not (id_candidates & only_ids):
+                continue
+            movie_id = data.get('dvdid') or data.get('cid') or folder_id or os.path.basename(dirpath)
+            tasks.append((movie_id, dirpath, os.path.join(dirpath, 'movie.nfo'), thumb_map))
         except Exception as e:
-            logger.warning(f'读取 movie.json 失败: {dirpath}: {e}')
+            logger.warning(f'解析 movie.json 失败，已跳过: {dirpath}: {e}')
             continue
-        thumb_map = _actor_thumb_map_from_json(data)
-        if not thumb_map:
-            skipped += 1
-            continue
-        matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
-        folder_id = matched.group(1) if matched else None
-        id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
-        if folder_id:
-            id_candidates.add(folder_id.upper())
-        if only_ids and not (id_candidates & only_ids):
-            continue
-        movie_id = data.get('dvdid') or data.get('cid') or folder_id or os.path.basename(dirpath)
-        tasks.append((movie_id, dirpath, os.path.join(dirpath, 'movie.nfo'), thumb_map))
     if skipped:
         logger.info(f'有 {skipped} 部影片没有可用的 DMM 演员头像链接，已跳过')
     logger.info(f'更新演员头像链接：共 {len(tasks)} 部影片')
@@ -749,42 +777,45 @@ def fill_missing_fanarts(root: str):
     for dirpath, dirnames, filenames in os.walk(root):
         if 'movie.json' not in filenames:
             continue
+        data = _read_movie_json_sidecar(dirpath)
+        if data is None:
+            continue
         try:
-            with open(os.path.join(dirpath, 'movie.json'), encoding='utf-8') as f:
-                data = json.load(f)
-        except Exception as e:
-            logger.warning(f'读取 movie.json 失败: {dirpath}: {e}')
-            continue
-        # 先按 only_ids 过滤，未选中的影片目录不做任何删除/下载操作
-        matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
-        folder_id = matched.group(1) if matched else None
-        id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
-        if folder_id:
-            id_candidates.add(folder_id.upper())
-        if only_ids and not (id_candidates & only_ids):
-            continue
-        fanart_dir = os.path.join(dirpath, 'extrafanart')
-        if os.path.isdir(fanart_dir):
-            has_valid = False
-            for f in os.listdir(fanart_dir):
-                fp = os.path.join(fanart_dir, f)
-                if not os.path.isfile(fp) or not f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
-                    continue
-                if valid_pic(fp):
-                    has_valid = True
-                    break
-                try:
-                    os.remove(fp)
-                except OSError:
-                    pass
-            if has_valid:
+            # 先按 only_ids 过滤，未选中的影片目录不做任何删除/下载操作
+            matched = re.match(r'^\[([^\]]+)\]', os.path.basename(dirpath))
+            folder_id = matched.group(1) if matched else None
+            id_candidates = {str(data[k]).upper() for k in ('dvdid', 'cid') if data.get(k)}
+            if folder_id:
+                id_candidates.add(folder_id.upper())
+            if only_ids and not (id_candidates & only_ids):
                 continue
-        pics = data.get('preview_pics') or []
-        if not pics:
-            skipped_no_urls += 1
+            fanart_dir = os.path.join(dirpath, 'extrafanart')
+            if os.path.isdir(fanart_dir):
+                # 扫描阶段只读取，不自动删除无法读取或自定义的图片
+                has_valid = False
+                for f in os.listdir(fanart_dir):
+                    fp = os.path.join(fanart_dir, f)
+                    if not os.path.isfile(fp) or not f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
+                        continue
+                    if valid_pic(fp):
+                        has_valid = True
+                        break
+                if has_valid:
+                    continue
+            pics = data.get('preview_pics') or []
+            if not isinstance(pics, list):
+                logger.warning(f'movie.json 中 preview_pics 字段格式无效，已跳过: {dirpath}')
+                skipped_no_urls += 1
+                continue
+            pics = [p for p in pics if isinstance(p, str) and p.strip()]
+            if not pics:
+                skipped_no_urls += 1
+                continue
+            movie_id = data.get('dvdid') or data.get('cid') or folder_id or os.path.basename(dirpath)
+            tasks.append((movie_id, dirpath, pics))
+        except Exception as e:
+            logger.warning(f'解析 movie.json 失败，已跳过: {dirpath}: {e}')
             continue
-        movie_id = data.get('dvdid') or data.get('cid') or folder_id or os.path.basename(dirpath)
-        tasks.append((movie_id, dirpath, pics))
     if skipped_no_urls:
         logger.warning(f'有 {skipped_no_urls} 部影片没有可用的剧照链接，已跳过')
     logger.info(f'补缺失剧照：共 {len(tasks)} 部缺少剧照的影片')
@@ -966,6 +997,37 @@ def _cleanup_empty_source_dir(movie: Movie):
         pass
 
 
+def _publish_file_no_overwrite(src, dst):
+    """把完成后的临时文件发布到目标路径；目标已存在时原子失败，绝不覆盖"""
+    if os.path.exists(dst):
+        raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError:
+        # 某些文件系统不支持硬链接：Windows 下 os.rename 目标已存在会失败
+        if os.name == 'nt':
+            os.rename(src, dst)
+            return
+    else:
+        os.remove(src)
+        return
+    # POSIX 兜底：独占创建目标后写入内容
+    fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        with os.fdopen(fd, 'wb') as out_fp:
+            with open(src, 'rb') as in_fp:
+                shutil.copyfileobj(in_fp, out_fp)
+    except BaseException:
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        raise
+    os.remove(src)
+
+
 def _commit_stage(stage_dir, final_dir):
     """把临时目录里的产物提交到最终目录，返回已提交目标路径列表用于失败回滚"""
     moved = []
@@ -987,9 +1049,7 @@ def _commit_stage(stage_dir, final_dir):
                 raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
         for src, dst, target_dir in entries:
             created_dirs.extend(_ensure_dirs(target_dir))
-            if os.path.exists(dst):
-                raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
-            os.replace(src, dst)
+            _publish_file_no_overwrite(src, dst)
             moved.append(dst)
     except Exception:
         for dst in reversed(moved):
@@ -1007,24 +1067,9 @@ def _rollback_renamed_videos(movie: Movie, use_hardlink: bool):
     new_paths = getattr(movie, 'new_paths', None) or []
     if len(new_paths) != len(movie.files):
         return
-    failed = []
-    for src, dst in zip(movie.files, new_paths):
-        if not os.path.exists(dst):
-            continue
-        try:
-            if use_hardlink:
-                os.remove(dst)
-            else:
-                if os.path.exists(src):
-                    failed.append((src, dst, '源路径已出现同名文件'))
-                    continue
-                os.makedirs(os.path.dirname(os.path.abspath(src)), exist_ok=True)
-                shutil.move(dst, src)
-        except Exception as e:
-            failed.append((src, dst, e))
-    if failed:
-        detail = '; '.join(f'视频仍在 "{d}"，目标 "{s}" 失败: {e}' for s, d, e in failed)
-        logger.error(f'回滚视频文件失败，请手动核对: {detail}')
+    conflicts = rollback_moved_files(list(zip(movie.files, new_paths)), use_hardlink)
+    if conflicts:
+        logger.error('回滚视频文件失败，请手动核对: ' + '; '.join(conflicts))
 
 
 def RunNormalMode(all_movies):
@@ -1364,11 +1409,6 @@ def entry():
     if Cfg().scanner.manual:
         reviewMovieID(movies, root)
     processed = RunNormalMode(movies)
-    if not Cfg().summarizer.move_files and not Cfg().scanner.only_ids:
-        # 全量重刮收尾：只处理本次整理涉及的目录，不做全库空目录清理/任意目录改名
-        if (Cfg().translator.engine and getattr(Cfg().translator.fields, 'actress', False)):
-            rename_actress_dirs(os.getcwd())
-
     sys.exit(0 if processed else 1)
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ from pathlib import Path
 import re
 import ctypes
 import logging
-import itertools
 import json
 from sys import platform
 from typing import List
@@ -20,6 +19,44 @@ from javsp.datatype import Movie
 
 logger = logging.getLogger(__name__)
 failed_items = []
+
+
+def _detect_ids(filepath: str):
+    """提取路径中的 DVDID/CID，单个文件解析异常时记录并返回空，避免中断整批扫描"""
+    try:
+        return get_id(filepath), get_cid(filepath)
+    except Exception as e:
+        logger.error(f"识别番号出错: '{filepath}': {e}")
+        return '', ''
+
+
+def _normalize_slice_files(files):
+    """校验并返回按分片顺序排列的文件列表；不符合分片规则时返回 None"""
+    if len(files) == 1:
+        return list(files)
+    dirs = set(os.path.dirname(i) for i in files)
+    if len(dirs) > 1:
+        return None
+    basenames = [os.path.basename(i) for i in files]
+    prefix = os.path.commonprefix(basenames)
+    try:
+        pattern_expr = re_escape(prefix) + r'\s*([a-z\d])\s*'
+        pattern = re.compile(pattern_expr, flags=re.I)
+    except re.error:
+        logger.debug(f"正则识别影片分片信息时出错: '{pattern_expr}'")
+        return None
+    remaining = [pattern.sub(r'\1', i).lower() for i in basenames]
+    postfixes = [i[1:] for i in remaining]
+    slices = [i[0] for i in remaining]
+    if len(set(postfixes)) != 1 or len(slices) != len(set(slices)):
+        logger.debug(f"无法识别分片信息: {prefix=}, {remaining=}")
+        return None
+    sorted_slices = sorted(slices)
+    first, last = sorted_slices[0], sorted_slices[-1]
+    if first not in ('0', '1', 'a') or ord(last) != (ord(first) + len(sorted_slices) - 1):
+        logger.debug(f"无效的分片起始编号或分片编号不连续: {sorted_slices=}")
+        return None
+    return [files[slices.index(i)] for i in sorted_slices]
 
 
 def _filter_only_ids(movies: List[Movie]) -> List[Movie]:
@@ -51,8 +88,7 @@ def scan_movies_in_place(root: str) -> List[Movie]:
             if ext not in Cfg().scanner.filename_extensions:
                 continue
             fullpath = os.path.join(dirpath, file)
-            dvdid = get_id(fullpath)
-            cid = get_cid(fullpath)
+            dvdid, cid = _detect_ids(fullpath)
             avid = cid if cid else dvdid
             if avid:
                 grouped.setdefault(avid, []).append(fullpath)
@@ -67,7 +103,7 @@ def scan_movies_in_place(root: str) -> List[Movie]:
                 mov = Movie(avid)
             else:
                 mov = Movie(cid=avid)
-                mov.dvdid = get_id(files[0])
+                mov.dvdid = _detect_ids(files[0])[0]
             mov.files = files
             mov.data_src = src
             logger.debug(f'影片数据源类型: {avid}: {src} ({os.path.relpath(dirpath, root)})')
@@ -86,7 +122,7 @@ def scan_movies(root: str) -> List[Movie]:
 
     # 扫描所有影片文件并获取它们的番号
     dic = {}    # avid: [abspath1, abspath2...]
-    small_videos = {}
+    small_video_files = []
     ignore_folder_name_pattern = re.compile('|'.join(Cfg().scanner.ignored_folder_name_pattern))
     for dirpath, dirnames, filenames in os.walk(root):
         for name in dirnames.copy():
@@ -115,10 +151,9 @@ def scan_movies(root: str) -> List[Movie]:
                     logger.debug(f"无法获取文件大小: '{fullpath}': {e}")
                     continue
                 if filesize < Cfg().scanner.minimum_size:
-                    small_videos.setdefault(file, []).append(fullpath)
+                    small_video_files.append(fullpath)
                     continue
-                dvdid = get_id(fullpath)
-                cid = get_cid(fullpath)
+                dvdid, cid = _detect_ids(fullpath)
                 # 如果文件名能匹配到cid，那么将cid视为有效id，因为此时dvdid多半是错的
                 avid = cid if cid else dvdid
                 if avid:
@@ -131,23 +166,30 @@ def scan_movies(root: str) -> List[Movie]:
                     fail.files = [fullpath]
                     failed_items.append(fail)
                     logger.error(f"无法提取影片番号: '{fullpath}'")
-    # 多分片影片容易有文件大小低于阈值的子片，进行特殊处理
+    # 多分片影片容易有文件大小低于阈值的子片：需与同目录已有影片的分片结构一致才归入
     has_avid = {}
-    for name in list(small_videos.keys()):
-        dvdid = get_id(name)
-        cid = get_cid(name)
+    skipped_small = []
+    for fullpath in small_video_files:
+        dvdid, cid = _detect_ids(fullpath)
         avid = cid if cid else dvdid
-        if avid in dic:
-            dic[avid].extend(small_videos.pop(name))
-        elif avid:
-            has_avid[name] = avid
+        merged = False
+        if avid and avid in dic:
+            same_dir = [f for f in dic[avid] if os.path.dirname(f) == os.path.dirname(fullpath)]
+            if same_dir and _normalize_slice_files(same_dir + [fullpath]) is not None:
+                dic[avid].append(fullpath)
+                merged = True
+        if not merged:
+            name_dvdid, name_cid = _detect_ids(os.path.basename(fullpath))
+            name_avid = name_cid if name_cid else name_dvdid
+            if name_avid:
+                has_avid[fullpath] = name_avid
+            skipped_small.append(fullpath)
     # 对于前面忽略的视频生成一个简单的提示
-    small_videos = {k:sorted(v) for k,v in sorted(small_videos.items())}
-    skipped_files = list(itertools.chain(*small_videos.values()))
+    skipped_files = sorted(skipped_small)
     skipped_cnt = len(skipped_files)
     if skipped_cnt > 0:
         if len(has_avid) > 0:
-            logger.info(f"跳过了 {', '.join(has_avid)} 等{skipped_cnt}个小于指定大小的视频文件")
+            logger.info(f"跳过了 {', '.join(sorted(set(has_avid.values())))} 等{skipped_cnt}个小于指定大小的视频文件")
         else:
             logger.info(f"跳过了{skipped_cnt}个小于指定大小的视频文件")
         logger.debug('跳过的视频文件如下:\n' + '\n'.join(skipped_files))
@@ -157,44 +199,12 @@ def scan_movies(root: str) -> List[Movie]:
         # 一一对应的直接略过
         if len(files) == 1:
             continue
-        dirs = set([os.path.split(i)[0] for i in files])
-        # 不同位置的多部影片有相同番号时，略过并报错
-        if len(dirs) > 1:
+        ordered = _normalize_slice_files(files)
+        if ordered is None:
             non_slice_dup[avid] = files
             del dic[avid]
             continue
-        # 提取分片信息（如果正则替换成功，只会剩下单个小写字符）。相关变量都要使用同样的列表生成顺序
-        basenames = [os.path.basename(i) for i in files]
-        prefix = os.path.commonprefix(basenames)
-        try:
-            pattern_expr = re_escape(prefix) + r'\s*([a-z\d])\s*'
-            pattern = re.compile(pattern_expr, flags=re.I)
-        except re.error:
-            logger.debug(f"正则识别影片分片信息时出错: '{pattern_expr}'")
-            del dic[avid]
-            continue
-        remaining = [pattern.sub(r'\1', i).lower() for i in basenames]
-        postfixes = [i[1:] for i in remaining]
-        slices = [i[0] for i in remaining]
-        # 如果有不同的后缀，说明有文件名不符合正则表达式条件（没有发生替换或不带分片信息）
-        if (len(set(postfixes)) != 1
-            # remaining为初步提取的分片信息，不允许有重复值
-            or len(slices) != len(set(slices))):
-            logger.debug(f"无法识别分片信息: {prefix=}, {remaining=}")
-            non_slice_dup[avid] = files
-            del dic[avid]
-            continue
-        # 影片编号必须从 0/1/a 开始且编号连续
-        sorted_slices = sorted(slices)
-        first, last = sorted_slices[0], sorted_slices[-1]
-        if (first not in ('0', '1', 'a')) or (ord(last) != (ord(first)+len(sorted_slices)-1)):
-            logger.debug(f"无效的分片起始编号或分片编号不连续: {sorted_slices=}")
-            non_slice_dup[avid] = files
-            del dic[avid]
-            continue
-        # 生成最终的分片信息
-        mapped_files = [files[slices.index(i)] for i in sorted_slices]
-        dic[avid] = mapped_files
+        dic[avid] = ordered
 
     # 汇总输出错误提示信息
     msg = ''
@@ -213,7 +223,7 @@ def scan_movies(root: str) -> List[Movie]:
         else:
             mov = Movie(cid=avid)
             # 即使初步识别为cid，也存储dvdid以供误识别时退回到dvdid模式进行抓取
-            mov.dvdid = get_id(files[0])
+            mov.dvdid = _detect_ids(files[0])[0]
         mov.files = files
         mov.data_src = src
         logger.debug(f'影片数据源类型: {avid}: {src}')
