@@ -21,6 +21,10 @@ class TranslationRuntime(BaseConfig):
     glossary_revision: str = '1'
     model_version: str = ''
 
+class Maintenance(BaseConfig):
+    backup_retention_days: NonNegativeInt = 14
+    min_free_mib: NonNegativeInt = 256
+
 class Scanner(BaseConfig):
     ignored_id_pattern: List[str]
     input_directory: Path | None = None
@@ -239,10 +243,34 @@ class Other(BaseConfig):
     workers: PositiveInt = 3
     update_actor_thumbs: bool = False
 
-def get_config_source():
+def _build_cli_parser():
     parser = ArgumentParser(prog='JavSP', description='汇总多站点数据的AV元数据刮削器', formatter_class=RawTextHelpFormatter)
     parser.add_argument('-c', '--config', help='使用指定的配置文件')
-    args, _ = parser.parse_known_args()
+    parser.add_argument('--action', choices=['health', 'plan', 'apply', 'history', 'resume', 'undo-plan'],
+                        help='维护动作：体检/生成预览计划/应用计划/查看历史/断点续作/撤销计划')
+    parser.add_argument('--plan-id', dest='plan_id', help='受控计划 ID（apply/resume/undo-plan 使用）')
+    parser.add_argument('--run-id', dest='run_id', help='指定运行 ID（恢复时使用）')
+    parser.add_argument('--only', dest='only', help='选择动作/字段：fanart、thumbs、fields:title、retranslate:plot、poster、cover、nfo、rename 等（逗号分隔）')
+    parser.add_argument('--fields', dest='fields', help='指定字段列表（逗号分隔）')
+    parser.add_argument('--item-id', dest='item_ids', action='append', default=[],
+                        help='仅处理指定库内目标 ID（可重复指定）')
+    parser.add_argument('--mode', choices=['fast', 'deep'], default=None, help='体检模式：fast 快速 / deep 深度')
+    parser.add_argument('--deep', action='store_true', help='等同于 --mode deep')
+    parser.add_argument('--json', dest='json_output', action='store_true', help='输出 JSON（便于脚本/测试）')
+    parser.add_argument('--dry-run', dest='dry_run', action='store_true', help='撤销预览，不修改媒体文件')
+    parser.add_argument('--allow-protected', dest='allow_protected', action='store_true',
+                        help='允许覆盖首次接管时受保护的非空值（人工锁定值仍保留）')
+    parser.add_argument('--limit', type=int, default=50, help='历史记录显示条数')
+    return parser
+
+
+def get_cli_args(argv=None):
+    args, _ = _build_cli_parser().parse_known_args(argv)
+    return args
+
+
+def get_config_source():
+    args = get_cli_args()
     sources = []
     if args.config is None:
         args.config = resource_path('config.yml')
@@ -260,4 +288,5 @@ class Cfg(BaseConfig):
     other: Other
     storage: Storage = Field(default_factory=Storage)
     translation_runtime: TranslationRuntime = Field(default_factory=TranslationRuntime)
+    maintenance: Maintenance = Field(default_factory=Maintenance)
     CONFIG_SOURCES=get_config_source()

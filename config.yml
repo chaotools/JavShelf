@@ -226,3 +226,10 @@ translation_runtime:
   glossary_revision: "1"
   # 模型版本：模型同名更换权重时手动提升（留空表示不额外区分）
   model_version: ""
+
+################################
+maintenance:
+  # 覆盖/删除前的备份保留天数（过期后明确不可撤销；0 表示立即过期，不建议）
+  backup_retention_days: 14
+  # 写入媒体目录前要求保留的最小可用磁盘空间（MiB）
+  min_free_mib: 256
