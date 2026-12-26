@@ -159,7 +159,7 @@ from javsp.web.base import download
 from javsp.web.exceptions import *
 from javsp.web.translate import translate_movie_info
 
-from javsp.config import Cfg, CrawlerID, UseJavDBCover
+from javsp.config import Cfg, CrawlerID, UseJavDBCover, get_cli_args
 from javsp.prompt import prompt
 
 actressAliasMap = {}
@@ -1806,6 +1806,11 @@ def entry():
             actressAliasMap = json.load(file)
 
     colorama.init(autoreset=True)
+
+    cli_args = get_cli_args()
+    if getattr(cli_args, 'action', None):
+        from javsp.library.maintenance import run_maintenance_cli
+        sys.exit(run_maintenance_cli(cli_args, Cfg()))
 
     version_info = 'JavSP ' + getattr(sys, 'javsp_version', '未知版本/从代码运行')
     logger.debug(version_info.center(60, '='))

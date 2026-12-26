@@ -206,7 +206,44 @@ class MainWindow(QMainWindow):
         tool_row.addWidget(self.update_thumbs_check)
         tool_row.addStretch(1)
         form.addRow('维护：', tool_row)
+
+        maint_row = QHBoxLayout()
+        self.health_btn = QPushButton('体检')
+        self.preview_btn = QPushButton('预览维护')
+        self.apply_plan_btn = QPushButton('应用计划')
+        self.cancel_preview_btn = QPushButton('取消预览')
+        self.history_btn = QPushButton('历史')
+        self.resume_btn = QPushButton('恢复')
+        self.undo_preview_btn = QPushButton('撤销预览')
+        self.undo_apply_btn = QPushButton('确认撤销')
+        for btn in (self.health_btn, self.preview_btn, self.apply_plan_btn,
+                    self.cancel_preview_btn, self.history_btn, self.resume_btn,
+                    self.undo_preview_btn, self.undo_apply_btn):
+            maint_row.addWidget(btn)
+        maint_row.addStretch(1)
+        form.addRow('维护入口：', maint_row)
+        # 语义化别名，便于外部调用
+        self.maintenance_health_btn = self.health_btn
+        self.maintenance_preview_btn = self.preview_btn
+        self.maintenance_apply_btn = self.apply_plan_btn
+        self.maintenance_cancel_btn = self.cancel_preview_btn
+        self.maintenance_history_btn = self.history_btn
+        self.maintenance_resume_btn = self.resume_btn
+        self.maintenance_undo_preview_btn = self.undo_preview_btn
+        self.maintenance_undo_apply_btn = self.undo_apply_btn
         root.addLayout(form)
+        self.health_btn.clicked.connect(self._on_health_clicked)
+        self.preview_btn.clicked.connect(self._on_preview_clicked)
+        self.apply_plan_btn.clicked.connect(self._on_apply_plan_clicked)
+        self.cancel_preview_btn.clicked.connect(self._on_cancel_preview_clicked)
+        self.history_btn.clicked.connect(self._on_history_clicked)
+        self.resume_btn.clicked.connect(self._on_resume_clicked)
+        self.undo_preview_btn.clicked.connect(self._on_undo_preview_clicked)
+        self.undo_apply_btn.clicked.connect(self._on_undo_apply_clicked)
+        self.maintenance_plan = None
+        self.maintenance_preview = None
+        self.maintenance_undo_preview_data = None
+        self.maintenance_last_plan_id = None
 
         self.mode_hint = QLabel('')
         self.mode_hint.setStyleSheet('color: #666;')
@@ -400,7 +437,8 @@ class MainWindow(QMainWindow):
 
         if fill_only or update_thumbs:
             self.service_label.setText('翻译服务：无需')
-            self._launch_job()
+            self._run_legacy_maintenance(input_dir, mode, only_ids)
+            return
         elif self.translate_check.isChecked():
             if self.translation_service.is_healthy():
                 self.translation_service.mark_ready()
@@ -424,6 +462,272 @@ class MainWindow(QMainWindow):
         else:
             self.service_label.setText('翻译服务：未启用')
             self._launch_job()
+
+    # ---------- 维护入口（B07） ----------
+
+    def _maintenance_root(self, folder=None) -> Path:
+        base = Path(folder or getattr(self, '_last_maintenance_folder', None)
+                    or self.folder_edit.text().strip() or self.app_dir)
+        sub = base / '#整理完成'
+        if sub.is_dir():
+            return sub
+        return base
+
+    def _new_maintenance_service(self, folder=None):
+        if folder is not None:
+            self._last_maintenance_folder = str(folder)
+        elif not getattr(self, '_last_maintenance_folder', None):
+            text = self.folder_edit.text().strip()
+            if text:
+                self._last_maintenance_folder = text
+        from javsp.config import Cfg
+        from javsp.library.maintenance import MaintenanceService
+        from confz import FileSource, EnvSource, CLArgSource
+        base = self.app_dir / 'config.yml'
+        if not base.is_file():
+            base = _REPO_ROOT / 'config.yml'
+        root = self._maintenance_root(folder)
+        sources = [
+            FileSource(file=str(base)),
+            EnvSource(prefix='JAVSP_', allow_all=True),
+            CLArgSource(prefix='o'),
+        ]
+        with Cfg.change_config_sources(sources):
+            cfg = Cfg()
+            return MaintenanceService(cfg, root=root)
+
+    def _display_maintenance_text(self, text):
+        if text:
+            self._append_log(text)
+
+    def preview_maintenance(self, folder=None, selected=None, fields=None, item_ids=None):
+        from javsp.core.plan import plan_display_text
+        if folder is None and self.folder_edit.text().strip():
+            folder = self.folder_edit.text().strip()
+        if folder is not None:
+            self._last_maintenance_folder = str(folder)
+        try:
+            service = self._new_maintenance_service(folder)
+            try:
+                plan = service.plan(selected=selected, fields=fields,
+                                    item_filters=list(item_ids or []))
+            finally:
+                service.close()
+        except Exception as e:
+            self._append_log(f'维护预览失败：{e}')
+            self.status_label.setText(f'维护预览失败：{e}')
+            return None
+        self.maintenance_plan = plan
+        self.maintenance_preview = plan
+        text = plan_display_text(plan)
+        self._append_log(text)
+        self.status_label.setText(
+            f"预览已生成（未修改媒体目录）：{plan.get('summary', {}).get('actions', 0)} 个动作，"
+            f"冲突 {len(plan.get('conflicts') or [])} 项")
+        return plan
+
+    def preview_maintenance_plan(self, folder=None, selected=None, fields=None, item_ids=None):
+        return self.preview_maintenance(folder, selected, fields, item_ids)
+
+    def cancel_maintenance_preview(self):
+        self.maintenance_plan = None
+        self.maintenance_preview = None
+        self.maintenance_undo_preview_data = None
+        self._append_log('已取消维护预览（未修改任何媒体文件）')
+        self.status_label.setText('已取消预览')
+        return True
+
+    def _on_cancel_preview_clicked(self):
+        self.cancel_maintenance_preview()
+
+    def apply_maintenance(self, plan_id=None):
+        from javsp.library.maintenance import _format_apply_result
+        if plan_id is None and self.maintenance_plan:
+            plan_id = self.maintenance_plan.get('plan_id')
+        if not plan_id:
+            plan_id = self.maintenance_last_plan_id
+        if not plan_id:
+            self.status_label.setText('没有可应用的维护计划，请先生成预览')
+            self._append_log('应用维护计划失败：没有可用的计划 ID')
+            return None
+        try:
+            service = self._new_maintenance_service()
+            try:
+                result = service.apply(plan_id)
+            finally:
+                service.close()
+        except Exception as e:
+            self._append_log(f'应用维护计划失败：{e}')
+            self.status_label.setText(f'应用维护计划失败：{e}')
+            return None
+        self.maintenance_last_plan_id = plan_id
+        self._display_maintenance_text(_format_apply_result(result))
+        if result.get('ok'):
+            self.maintenance_plan = None
+            self.maintenance_preview = None
+        self.status_label.setText(
+            f"维护执行：{result.get('status')} 已提交 {result.get('actions_committed', 0)}/"
+            f"{result.get('actions_total', 0)}")
+        return result
+
+    def health_maintenance(self, mode='fast', folder=None):
+        from javsp.library.maintenance import _format_health
+        try:
+            service = self._new_maintenance_service(folder)
+            try:
+                report = service.health(mode=mode)
+            finally:
+                service.close()
+        except Exception as e:
+            self._append_log(f'体检失败：{e}')
+            self.status_label.setText(f'体检失败：{e}')
+            return None
+        self._display_maintenance_text(_format_health(report))
+        summary = report.get('summary') or {}
+        self.status_label.setText(
+            f"体检完成：条目 {summary.get('items', 0)}，问题 {summary.get('issues', 0)}"
+            f"（错误 {summary.get('errors', 0)}，警告 {summary.get('warnings', 0)}）")
+        return report
+
+    def history_maintenance(self, folder=None, limit=50):
+        from javsp.library.maintenance import _format_history
+        try:
+            service = self._new_maintenance_service(folder)
+            try:
+                history = service.history(limit=limit)
+            finally:
+                service.close()
+        except Exception as e:
+            self._append_log(f'读取历史失败：{e}')
+            return None
+        self._display_maintenance_text(_format_history(history))
+        return history
+
+    def resume_maintenance(self, plan_id=None, folder=None):
+        from javsp.library.maintenance import _format_resume_result
+        try:
+            service = self._new_maintenance_service(folder)
+            try:
+                result = service.resume(plan_id=plan_id)
+            finally:
+                service.close()
+        except Exception as e:
+            self._append_log(f'恢复失败：{e}')
+            self.status_label.setText(f'恢复失败：{e}')
+            return None
+        self._display_maintenance_text(_format_resume_result(result))
+        self.status_label.setText(f"恢复结果：{result.get('status')}")
+        return result
+
+    def preview_undo_maintenance(self, plan_id=None, folder=None):
+        from javsp.library.maintenance import _format_undo_result
+        if plan_id is None:
+            plan_id = (self.maintenance_plan or {}).get('plan_id') or self.maintenance_last_plan_id
+        if not plan_id:
+            self.status_label.setText('没有可撤销的计划')
+            self._append_log('撤销预览失败：没有可用的计划 ID')
+            return None
+        try:
+            service = self._new_maintenance_service(folder)
+            try:
+                preview = service.undo_preview(plan_id)
+            finally:
+                service.close()
+        except Exception as e:
+            self._append_log(f'撤销预览失败：{e}')
+            return None
+        self.maintenance_undo_preview_data = preview
+        self._display_maintenance_text(_format_undo_result(preview))
+        self.status_label.setText(
+            f"撤销预览：{'可撤销' if preview.get('undoable') else '不可撤销'}"
+            f"，冲突 {len(preview.get('conflicts') or [])} 项（未修改媒体文件）")
+        return preview
+
+    def apply_undo_maintenance(self, plan_id=None, folder=None):
+        from javsp.library.maintenance import _format_undo_result
+        if plan_id is None:
+            plan_id = (self.maintenance_undo_preview_data or {}).get('plan_id') or self.maintenance_last_plan_id
+        if not plan_id:
+            self.status_label.setText('没有可撤销的计划')
+            return None
+        try:
+            service = self._new_maintenance_service(folder)
+            try:
+                result = service.undo(plan_id)
+            finally:
+                service.close()
+        except Exception as e:
+            self._append_log(f'撤销失败：{e}')
+            self.status_label.setText(f'撤销失败：{e}')
+            return None
+        self._display_maintenance_text(_format_undo_result(result))
+        self.status_label.setText(f"撤销结果：{result.get('status')}")
+        return result
+
+    def _on_health_clicked(self):
+        self.health_maintenance()
+
+    def _on_preview_clicked(self):
+        self.preview_maintenance()
+
+    def _on_apply_plan_clicked(self):
+        self.apply_maintenance()
+
+    def _on_history_clicked(self):
+        self.history_maintenance()
+
+    def _on_resume_clicked(self):
+        self.resume_maintenance()
+
+    def _on_undo_preview_clicked(self):
+        self.preview_undo_maintenance()
+
+    def _on_undo_apply_clicked(self):
+        self.apply_undo_maintenance()
+
+    def _run_legacy_maintenance(self, input_dir: Path, mode: str, only_ids=None):
+        """原“仅补剧照/仅更新头像”按钮映射到统一维护动作。"""
+        action_name = 'fanart' if mode == 'fill_fanarts' else 'thumbs'
+        plan = self.preview_maintenance(
+            folder=str(input_dir), selected=[action_name], item_ids=only_ids or None)
+        if not plan:
+            self.summary = '成功 0 部，失败 1 部'
+            self.failed_items = [{'id': i, 'error': '维护预览失败'} for i in (only_ids or [])]
+            self._append_log('整理结束: 成功 0 部, 失败 1 部')
+            self._on_job_finished(1)
+            return
+        total = len(plan.get('actions') or [])
+        if total == 0:
+            self.total = 0
+            self.done = 0
+            self.summary = '成功 0 部，失败 0 部'
+            self._append_log('整理结束: 成功 0 部, 失败 0 部')
+            self._on_job_finished(0)
+            return
+        result = self.apply_maintenance(plan.get('plan_id'))
+        if result is None:
+            self.summary = '成功 0 部，失败 1 部'
+            self.failed_items = [{'id': '维护任务', 'error': '应用计划失败'}]
+            self._append_log('整理结束: 成功 0 部, 失败 1 部')
+            self._on_job_finished(1)
+            return
+        committed = int(result.get('actions_committed', 0) or 0)
+        errors = result.get('errors') or []
+        failed = len(errors)
+        self.total = total
+        self.done = committed
+        self.failed_items = []
+        self.succeeded_ids = set()
+        for err in errors:
+            item_id = err.get('item_id') or '维护任务'
+            self.failed_items.append({'id': item_id, 'error': err.get('error') or '失败'})
+            self._append_log(f"整理失败 [{item_id}]: {err.get('error') or '失败'}")
+        for item in result.get('results') or []:
+            if item.get('status') in ('committed', 'skipped'):
+                self.succeeded_ids.add(str(item.get('item_id') or ''))
+        self.summary = f'成功 {committed} 部，失败 {failed} 部'
+        self._append_log(f'整理结束: 成功 {committed} 部, 失败 {failed} 部')
+        self._on_job_finished(0 if failed == 0 and result.get('ok') else 1)
 
     def _selected_strategy(self) -> str:
         value = self.strategy_combo.currentData()
