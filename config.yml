@@ -215,3 +215,14 @@ storage:
   cache_max_mib: 2048
   # 强制刷新：忽略已有缓存重新抓取并更新（只影响本次运行）
   cache_refresh: false
+
+################################
+translation_runtime:
+  # 本地翻译模型最大并发请求数
+  max_inflight: 1
+  # 本地翻译服务空闲释放时间（分钟）
+  idle_minutes: 10
+  # 词典版本：修改锁定术语后手动提升，以触发重新翻译
+  glossary_revision: "1"
+  # 模型版本：模型同名更换权重时手动提升（留空表示不额外区分）
+  model_version: ""

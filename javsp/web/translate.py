@@ -238,7 +238,9 @@ def translate_movie_info(info: MovieInfo):
     if info.title and Cfg().translator.fields.title:
         with translation_service.translation_context(field='title', context=list(info.actress or [])):
             result = translate(info.title, Cfg().translator.engine, info.actress)
-        if result.get('trans'):
+        if result.get('skipped'):
+            logger.debug('跳过翻译标题（纯中文内容）: ' + str(result.get('skipped')))
+        elif result.get('trans'):
             if not info.ori_title:
                 info.ori_title = info.title
                 # 如果有的话，附加断句信息
@@ -253,7 +255,9 @@ def translate_movie_info(info: MovieInfo):
     if info.plot and Cfg().translator.fields.plot:
         with translation_service.translation_context(field='plot', context=list(info.actress or [])):
             result = translate(info.plot, Cfg().translator.engine, info.actress)
-        if result.get('trans'):
+        if result.get('skipped'):
+            logger.debug('跳过翻译简介（纯中文内容）: ' + str(result.get('skipped')))
+        elif result.get('trans'):
             # 只有翻译过plot的影片才可能需要ori_plot属性，因此在运行时动态添加，而不添加到类型定义里
             setattr(info, 'ori_plot', info.plot)
             info.plot = result['trans']
@@ -288,10 +292,10 @@ def translate(texts, engine: Union[
               翻译出错: {'error': 'baidu: 54000: PARAM_FROM_TO_OR_Q_EMPTY'}
     """
     if engine is None:
-        return {'trans': texts}
+        return {'trans': texts, 'orig': texts}
     return translation_service.translate_cached(
         texts, engine, actress=actress, prompt=prompt,
-        dispatch=lambda: _translate_engine(texts, engine, actress, prompt))
+        dispatch=lambda payload_text: _translate_engine(payload_text, engine, actress, prompt))
 
 
 def _translate_engine(texts, engine: Union[

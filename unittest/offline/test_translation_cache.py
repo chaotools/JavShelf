@@ -54,7 +54,7 @@ def test_singleflight_merges_ten_identical_requests(active_store, monkeypatch):
         with lock:
             calls.append(texts)
         time.sleep(0.1)
-        return {'trans': '译文', 'orig_break': ['原文'], 'trans_break': ['译文']}
+        return {'trans': '译文', 'orig_break': ['テスト原文'], 'trans_break': ['译文']}
 
     monkeypatch.setattr(tr, '_translate_engine', fake_engine)
     results = [None] * 10
@@ -64,7 +64,7 @@ def test_singleflight_merges_ten_identical_requests(active_store, monkeypatch):
         try:
             with translation_service.translation_context(field='title', context=['演员']):
                 barrier.wait(timeout=10)
-                results[index] = tr.translate('原文', engine, actress=['演员'])
+                results[index] = tr.translate('テスト原文', engine, actress=['演员'])
         except Exception as e:
             errors.append(repr(e))
 
@@ -75,7 +75,7 @@ def test_singleflight_merges_ten_identical_requests(active_store, monkeypatch):
         thread.join(timeout=10)
     assert not errors
     assert len(calls) == 1
-    expected = {'trans': '译文', 'orig_break': ['原文'], 'trans_break': ['译文']}
+    expected = {'trans': '译文', 'orig': 'テスト原文', 'orig_break': ['テスト原文'], 'trans_break': ['译文']}
     assert results == [expected] * 10
     assert len({id(result) for result in results}) == 10
     stats = store.stats()
@@ -87,7 +87,7 @@ def test_singleflight_merges_ten_identical_requests(active_store, monkeypatch):
     results[0]['orig_break'].append('污染')
     assert results[1] == expected
     with translation_service.translation_context(field='title', context=['演员']):
-        cached = tr.translate('原文', engine, actress=['演员'])
+        cached = tr.translate('テスト原文', engine, actress=['演员'])
     assert cached == expected
     assert len(calls) == 1
     assert store.stats()['translation_hit'] == 1
@@ -96,43 +96,43 @@ def test_singleflight_merges_ten_identical_requests(active_store, monkeypatch):
 def test_translation_cache_key_policy():
     engine = _engine()
     base = translation_service.make_translation_cache_key(
-        field='title', text='原文', engine=engine, prompt=None,
+        field='title', text='テスト原文', engine=engine, prompt=None,
         glossary_revision='1', context=['A'], params={'temperature': 0})
     same = translation_service.make_translation_cache_key(
-        field='title', text='原文', engine=_engine(api_key='different-secret'),
+        field='title', text='テスト原文', engine=_engine(api_key='different-secret'),
         prompt=None, glossary_revision='1', context=['A'], params={'temperature': 0})
     assert base == same
     variants = [
         translation_service.make_translation_cache_key(
-            field='plot', text='原文', engine=engine, glossary_revision='1', context=['A']),
+            field='plot', text='テスト原文', engine=engine, glossary_revision='1', context=['A']),
         translation_service.make_translation_cache_key(
             field='title', text='另一段', engine=engine, glossary_revision='1', context=['A']),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=_engine(model='mock-2'),
+            field='title', text='テスト原文', engine=_engine(model='mock-2'),
             glossary_revision='1', context=['A']),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=_engine(name='claude'),
+            field='title', text='テスト原文', engine=_engine(name='claude'),
             glossary_revision='1', context=['A']),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=_engine(url='http://127.0.0.1:8/v1'),
+            field='title', text='テスト原文', engine=_engine(url='http://127.0.0.1:8/v1'),
             glossary_revision='1', context=['A']),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=engine, prompt='自定义提示',
+            field='title', text='テスト原文', engine=engine, prompt='自定义提示',
             glossary_revision='1', context=['A']),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=engine,
+            field='title', text='テスト原文', engine=engine,
             glossary_revision='2', context=['A']),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=engine,
+            field='title', text='テスト原文', engine=engine,
             glossary_revision='1', context=['B']),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=engine,
+            field='title', text='テスト原文', engine=engine,
             glossary_revision='1', context=['A'], params={'temperature': 1}),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=engine,
+            field='title', text='テスト原文', engine=engine,
             glossary_revision='1', context=['A'], target_lang='en'),
         translation_service.make_translation_cache_key(
-            field='title', text='原文', engine=engine,
+            field='title', text='テスト原文', engine=engine,
             glossary_revision='1', context=['A'], model_version='v2'),
     ]
     assert all(key != base for key in variants)
@@ -154,28 +154,28 @@ def test_model_prompt_context_field_change_retranslates(active_store, monkeypatc
 
     def call(engine_obj, field='title', context=('A',), prompt=None):
         with translation_service.translation_context(field=field, context=list(context)):
-            return tr.translate('原文', engine_obj, prompt=prompt)
+            return tr.translate('テスト原文', engine_obj, prompt=prompt)
 
-    assert call(engine)['trans'] == '译:model-a:原文'
-    assert call(engine)['trans'] == '译:model-a:原文'
+    assert call(engine)['trans'] == '译:model-a:テスト原文'
+    assert call(engine)['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 1
-    assert call(other_model)['trans'] == '译:model-b:原文'
+    assert call(other_model)['trans'] == '译:model-b:テスト原文'
     assert len(calls) == 2
-    assert call(engine)['trans'] == '译:model-a:原文'
+    assert call(engine)['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 2
-    assert call(engine, context=('B',))['trans'] == '译:model-a:原文'
+    assert call(engine, context=('B',))['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 3
-    assert call(engine, field='plot')['trans'] == '译:model-a:原文'
+    assert call(engine, field='plot')['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 4
-    assert call(engine, prompt='提示一')['trans'] == '译:model-a:原文'
+    assert call(engine, prompt='提示一')['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 5
-    assert call(engine, prompt='提示一')['trans'] == '译:model-a:原文'
+    assert call(engine, prompt='提示一')['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 5
-    monkeypatch.setenv('JAVSP_GLOSSARY_REVISION', '2')
-    assert call(engine)['trans'] == '译:model-a:原文'
+    monkeypatch.setitem(vars(Cfg().translation_runtime), 'glossary_revision', '2')
+    assert call(engine)['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 6
     monkeypatch.setenv('JAVSP_TRANSLATION_MODEL_VERSION', 'weights-2')
-    assert call(engine)['trans'] == '译:model-a:原文'
+    assert call(engine)['trans'] == '译:model-a:テスト原文'
     assert len(calls) == 7
 
 
@@ -200,10 +200,10 @@ def test_waiter_timeout_exits_and_owner_completes(active_store, monkeypatch):
     waiter_result = {}
 
     def owner():
-        owner_result['value'] = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
+        owner_result['value'] = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
 
     def waiter():
-        waiter_result['value'] = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
+        waiter_result['value'] = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
 
     owner_thread = threading.Thread(target=owner)
     owner_thread.start()
@@ -217,11 +217,11 @@ def test_waiter_timeout_exits_and_owner_completes(active_store, monkeypatch):
 
     release.set()
     owner_thread.join(timeout=2.0)
-    assert owner_result['value'] == {'trans': '完成'}
+    assert owner_result['value'] == {'trans': '完成', 'orig': 'テスト原文'}
     assert len(calls) == 1
     assert translation_service.inflight_count() == 0
-    cached = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
-    assert cached == {'trans': '完成'}
+    cached = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
+    assert cached == {'trans': '完成', 'orig': 'テスト原文'}
     assert len(calls) == 1
 
 
@@ -249,10 +249,10 @@ def test_owner_failure_releases_waiters_and_not_cached(active_store, monkeypatch
     waiter_result = {}
 
     def owner():
-        owner_result['value'] = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
+        owner_result['value'] = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
 
     def waiter():
-        waiter_result['value'] = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
+        waiter_result['value'] = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
 
     owner_thread = threading.Thread(target=owner)
     owner_thread.start()
@@ -270,8 +270,8 @@ def test_owner_failure_releases_waiters_and_not_cached(active_store, monkeypatch
     assert db.connection().execute('SELECT COUNT(*) FROM translations').fetchone()[0] == 0
 
     should_fail[0] = False
-    result = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
-    assert result == {'trans': '成功译文'}
+    result = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
+    assert result == {'trans': '成功译文', 'orig': 'テスト原文'}
     assert len(calls) == 2
     assert db.connection().execute('SELECT COUNT(*) FROM translations').fetchone()[0] == 1
 
@@ -290,13 +290,13 @@ def test_failed_empty_identity_results_not_cached(tmp_path, monkeypatch):
         monkeypatch.setattr(tr, '_translate_engine',
                             lambda texts, engine, actress=[], prompt=None: {'error': 'offline'})
         info = MovieInfo('ABC-123')
-        info.title, info.plot, info.actress = '原标题', '原简介', []
+        info.title, info.plot, info.actress = 'テスト原标题', 'テスト原简介', []
         tr.translate_movie_info(info)
-        assert info.title == '原标题' and info.plot == '原简介'
+        assert info.title == 'テスト原标题' and info.plot == 'テスト原简介'
         assert not hasattr(info, 'ori_plot')
         assert db.connection().execute('SELECT COUNT(*) FROM translations').fetchone()[0] == 0
 
-        for result in ({'trans': ''}, {'trans': '原标题'}):
+        for result in ({'trans': ''}, {'trans': 'テスト原标题'}):
             calls = []
 
             def dispatch(texts, engine, actress=[], prompt=None, _result=result):
@@ -305,9 +305,9 @@ def test_failed_empty_identity_results_not_cached(tmp_path, monkeypatch):
 
             monkeypatch.setattr(tr, '_translate_engine', dispatch)
             with translation_service.translation_context(field='title', context=[]):
-                assert tr.translate('原标题', engine)['trans'] == result['trans']
+                assert tr.translate('テスト原标题', engine)['trans'] == result['trans']
             with translation_service.translation_context(field='title', context=[]):
-                tr.translate('原标题', engine)
+                tr.translate('テスト原标题', engine)
             assert len(calls) == 2
         assert db.connection().execute('SELECT COUNT(*) FROM translations').fetchone()[0] == 0
     finally:
@@ -334,21 +334,21 @@ def test_translation_success_caches_fields_and_breaks(tmp_path, monkeypatch):
 
         monkeypatch.setattr(tr, '_translate_engine', dispatch)
         info1 = MovieInfo('ABC-123')
-        info1.title, info1.plot, info1.actress = '标题原文', '简介原文', []
+        info1.title, info1.plot, info1.actress = 'テスト标题原文', 'テスト简介原文', []
         tr.translate_movie_info(info1)
-        assert info1.title == '中文标题原文'
-        assert info1.plot == '中文简介原文'
-        assert info1.ori_title == '标题原文'
-        assert info1.ori_title_break == ['标题原文']
-        assert info1.title_break == ['中文标题原文']
+        assert info1.title == '中文テスト标题原文'
+        assert info1.plot == '中文テスト简介原文'
+        assert info1.ori_title == 'テスト标题原文'
+        assert info1.ori_title_break == ['テスト标题原文']
+        assert info1.title_break == ['中文テスト标题原文']
         assert len(calls) == 2
 
         info2 = MovieInfo('ABC-124')
-        info2.title, info2.plot, info2.actress = '标题原文', '简介原文', []
+        info2.title, info2.plot, info2.actress = 'テスト标题原文', 'テスト简介原文', []
         tr.translate_movie_info(info2)
-        assert info2.title == '中文标题原文' and info2.plot == '中文简介原文'
-        assert info2.ori_title_break == ['标题原文']
-        assert info2.title_break == ['中文标题原文']
+        assert info2.title == '中文テスト标题原文' and info2.plot == '中文テスト简介原文'
+        assert info2.ori_title_break == ['テスト标题原文']
+        assert info2.title_break == ['中文テスト标题原文']
         assert len(calls) == 2
         stats = store.stats()
         assert stats['translation_write'] == 2
@@ -370,13 +370,13 @@ def test_force_refresh_retranslates_and_updates_cache(active_store, monkeypatch)
         return {'trans': answers[min(len(calls) - 1, len(answers) - 1)]}
 
     monkeypatch.setattr(tr, '_translate_engine', dispatch)
-    assert _in_context('title', ['A'], lambda: tr.translate('原文', engine))['trans'] == '旧译'
+    assert _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))['trans'] == '旧译'
     assert len(calls) == 1
     store.force_refresh = True
-    assert _in_context('title', ['A'], lambda: tr.translate('原文', engine))['trans'] == '新译'
+    assert _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))['trans'] == '新译'
     assert len(calls) == 2
     store.force_refresh = False
-    assert _in_context('title', ['A'], lambda: tr.translate('原文', engine))['trans'] == '新译'
+    assert _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))['trans'] == '新译'
     assert len(calls) == 2
 
 
@@ -395,7 +395,7 @@ def test_translation_cache_persists_across_store_restart(tmp_path, monkeypatch):
     store1 = cache_mod.CacheStore(db1)
     previous = cache_mod.activate_cache(store1)
     try:
-        first = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
+        first = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
         assert first['trans'] == '中文译文'
         assert len(calls) == 1
     finally:
@@ -407,8 +407,8 @@ def test_translation_cache_persists_across_store_restart(tmp_path, monkeypatch):
     store2 = cache_mod.CacheStore(db2)
     previous = cache_mod.activate_cache(store2)
     try:
-        second = _in_context('title', ['A'], lambda: tr.translate('原文', engine))
-        assert second == {'trans': '中文译文', 'orig_break': ['原文'], 'trans_break': ['中文译文']}
+        second = _in_context('title', ['A'], lambda: tr.translate('テスト原文', engine))
+        assert second == {'trans': '中文译文', 'orig': 'テスト原文', 'orig_break': ['テスト原文'], 'trans_break': ['中文译文']}
         assert len(calls) == 1
         assert store2.stats()['translation_hit'] == 1
     finally:
@@ -433,8 +433,8 @@ def test_unavailable_translation_cache_degrades(tmp_path, monkeypatch, caplog):
     caplog.set_level('WARNING', logger='javsp.storage.cache')
     try:
         with translation_service.translation_context(field='title', context=['A']):
-            assert tr.translate('原文', _engine())['trans'] == '中文'
-            assert tr.translate('原文', _engine())['trans'] == '中文'
+            assert tr.translate('テスト原文', _engine())['trans'] == '中文'
+            assert tr.translate('テスト原文', _engine())['trans'] == '中文'
         assert store.available is False
         assert store.stats()['errors'] >= 2
         assert any('缓存操作失败' in record.message for record in caplog.records)

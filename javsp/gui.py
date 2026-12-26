@@ -24,6 +24,30 @@ from PySide6.QtWidgets import (
     QGroupBox,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from javsp.services import translation as translation_service_mod
+
+
+def _load_translation_runtime_config(app_dir) -> dict:
+    data = {}
+    try:
+        cfg = yaml.safe_load((Path(app_dir) / 'config.yml').read_text(encoding='utf-8')) or {}
+        data = cfg.get('translation_runtime') or {}
+    except Exception:
+        data = {}
+    try:
+        max_inflight = max(1, int(data.get('max_inflight', 1)))
+    except (TypeError, ValueError):
+        max_inflight = 1
+    try:
+        idle_minutes = max(0.0, float(
+            data.get('idle_minutes', 10) if data.get('idle_minutes') is not None else 10))
+    except (TypeError, ValueError):
+        idle_minutes = 10.0
+    return {'max_inflight': max_inflight, 'idle_minutes': idle_minutes}
+
 
 def _app_dir() -> Path:
     if getattr(sys, 'frozen', False):
@@ -90,9 +114,22 @@ class MainWindow(QMainWindow):
         self.stop_time = 0.0
         self.service_wait_start = 0.0
 
+        self.translation_config = _load_translation_runtime_config(self.app_dir)
+        self.translation_service = translation_service_mod.LocalTranslationService(
+            health_check=_server_healthy,
+            start_process=self._spawn_server_process,
+            stop_process=self._terminate_server_process,
+            max_inflight=self.translation_config['max_inflight'],
+            idle_minutes=self.translation_config['idle_minutes'],
+        )
+
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self._on_tick)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(30000)
+        self._idle_timer.timeout.connect(self._on_idle_tick)
+        self._idle_timer.start()
 
         self._build_ui()
         self._init_defaults()
@@ -336,8 +373,9 @@ class MainWindow(QMainWindow):
             self.service_label.setText('翻译服务：无需')
             self._launch_job()
         elif self.translate_check.isChecked():
-            if _server_healthy():
-                self.service_started = False
+            if self.translation_service.is_healthy():
+                self.translation_service.mark_ready()
+                self.service_started = self.translation_service.owned
                 self.service_label.setText('翻译服务：运行中')
                 self._launch_job()
             else:
@@ -420,25 +458,31 @@ class MainWindow(QMainWindow):
         self._append_log('JavSP 已启动 (PID %s)' % self.proc.pid)
         self.timer.start()
 
-    def _start_translation_server(self) -> bool:
+    def _spawn_server_process(self):
         exe = self.local_ai / 'llama' / 'llama-server.exe'
         model = self.local_ai / 'models' / 'sakura-8b-qwen3-v1.1-iq4xs.gguf'
         if not exe.exists() or not model.exists():
-            return False
+            return None
         try:
             self.server_log_file = open(self.local_ai / 'server.log', 'ab')
-            self.server_proc = subprocess.Popen(
+            return subprocess.Popen(
                 [str(exe), '-m', str(model), '--host', '127.0.0.1', '--port', '8080',
                  '-ngl', '99', '-c', '4096', '--reasoning-budget', '0', '--no-webui',
                  '--alias', 'sakura-8b'],
                 cwd=str(exe.parent), stdout=self.server_log_file, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
-            self.service_started = True
-            return True
         except Exception as e:
             self._close_server_log()
             self._append_log(f'启动翻译服务失败：{e}')
-            return False
+            return None
+
+    def _start_translation_server(self) -> bool:
+        proc = self.translation_service.start_process()
+        self.server_proc = proc
+        if proc is not None:
+            self.service_started = True
+            return True
+        return False
 
     def _close_server_log(self):
         f = self.server_log_file
@@ -449,10 +493,8 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-    def _stop_translation_server(self):
-        proc = self.server_proc
-        self.server_proc = None
-        if proc is not None and proc.poll() is None:
+    def _terminate_server_process(self, proc):
+        if proc is not None and getattr(proc, 'poll', lambda: None)() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=3)
@@ -462,9 +504,23 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
         self._close_server_log()
-        if self.service_started:
+        self.server_proc = None
+        self.service_started = False
+
+    def _stop_translation_server(self):
+        stopped = self.translation_service.shutdown()
+        if stopped:
+            self.server_proc = None
             self.service_started = False
             self.service_label.setText('翻译服务：已停止')
+        return stopped
+
+    def _on_idle_tick(self):
+        if self.state != 'idle':
+            return
+        if self.translation_service.release_if_idle():
+            self.service_label.setText('翻译服务：已停止')
+            self._append_log('翻译服务空闲，已自动释放')
 
     def _on_stop(self):
         if self.state == 'starting_service':
@@ -485,14 +541,17 @@ class MainWindow(QMainWindow):
 
     def _on_tick(self):
         if self.state == 'starting_service':
-            if _server_healthy():
+            if self.translation_service.is_healthy():
+                self.translation_service.mark_ready()
                 self.service_label.setText('翻译服务：运行中')
                 self._append_log('翻译服务已就绪')
                 self._launch_job()
-            elif (time.time() - self.service_wait_start > 45) or (
-                    self.server_proc is not None and self.server_proc.poll() is not None):
-                self._stop_translation_server()
-                self._finish_with_error('本地翻译服务启动失败，请检查 local_ai 目录，或关闭中文翻译后重试')
+            else:
+                proc = self.translation_service.owned_process
+                exited = proc is not None and proc.poll() is not None
+                if (time.time() - self.service_wait_start > 45) or exited:
+                    self._stop_translation_server()
+                    self._finish_with_error('本地翻译服务启动失败，请检查 local_ai 目录，或关闭中文翻译后重试')
             return
         if self.state == 'running':
             self._read_new_log()
@@ -809,7 +868,6 @@ class MainWindow(QMainWindow):
         self.proc = None
         stopped = self.stop_requested
         self.stop_requested = False
-        self._stop_translation_server()
         self._reset_idle()
         self._report_job_stderr(code)
         self._save_failures(job_finished=True, stopped=stopped, exit_code=code)
@@ -844,6 +902,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self._idle_timer.stop()
         was_running = self.proc is not None and self.proc.poll() is None
         if was_running:
             try:
