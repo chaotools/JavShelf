@@ -494,6 +494,76 @@ def _part_from_row(row):
     return dict(row)
 
 
+def _claim_ingest_item_id(conn, item, new_path_keys, new_file_keys, unavailable_ids):
+    """优先沿用已提交/已登记整理动作的 item_id，保持动作、字段证据与最终索引一致。"""
+    try:
+        rows = conn.execute(
+            "SELECT action_id, item_id, before_json, status FROM actions "
+            "WHERE action_type = 'ingest' AND item_id IS NOT NULL "
+            "AND status IN ('intent', 'committed', 'partial', 'published', 'running', "
+            "'needs_review') "
+            "ORDER BY created_at DESC, action_id DESC").fetchall()
+    except Exception:
+        return None
+    item_dvdid = str(item.get('dvdid') or '').strip().upper()
+    item_cid = str(item.get('cid') or '').strip().lower()
+    for row in rows:
+        candidate = row['item_id']
+        if not candidate or candidate in unavailable_ids:
+            continue
+        try:
+            before = json.loads(row['before_json'] or '{}')
+        except (TypeError, ValueError):
+            before = {}
+        if not isinstance(before, dict):
+            before = {}
+        b_dvdid = str(before.get('dvdid') or '').strip().upper()
+        b_cid = str(before.get('cid') or '').strip().lower()
+        if b_dvdid and item_dvdid and b_dvdid != item_dvdid:
+            continue
+        if b_cid and item_cid and b_cid != item_cid:
+            continue
+        if (b_dvdid or b_cid) and not (
+                (b_dvdid and b_dvdid == item_dvdid) or (b_cid and b_cid == item_cid)):
+            # 动作有明确编号但扫描条目编号不一致：不错误关联
+            if item_dvdid or item_cid:
+                continue
+        matched = False
+        src_files = before.get('src_files') or []
+        for path in src_files:
+            if path and path_key(path) in new_path_keys:
+                matched = True
+                break
+        if not matched:
+            try:
+                changes = conn.execute(
+                    'SELECT path, target_path, before_json, after_json FROM file_changes '
+                    'WHERE action_id = ?', (row['action_id'],)).fetchall()
+            except Exception:
+                changes = []
+            for change in changes:
+                for field in ('path', 'target_path'):
+                    value = change[field] if hasattr(change, '__getitem__') else None
+                    if value and path_key(value) in new_path_keys:
+                        matched = True
+                        break
+                if matched:
+                    break
+                for json_field in ('before_json', 'after_json'):
+                    try:
+                        payload = json.loads(change[json_field] or '{}')
+                    except (TypeError, ValueError):
+                        payload = {}
+                    if isinstance(payload, dict) and payload.get('file_key') in new_file_keys:
+                        matched = True
+                        break
+                if matched:
+                    break
+        if matched:
+            return candidate
+    return None
+
+
 def sync_library_index(db, root, cfg=None, clock=None, compute_hashes=False):
     """扫描并增量更新持久索引，返回扫描摘要。root 不可用时保留全部已有记录。"""
     scan = scan_library(root, cfg=cfg, compute_hashes=compute_hashes)
@@ -532,6 +602,7 @@ def sync_library_index(db, root, cfg=None, clock=None, compute_hashes=False):
             by_work.setdefault(existing['work_id'], []).append(existing)
 
         seen_item_ids = set()
+        unavailable_ids = set(existing_items.keys())
         for item in scan['items']:
             work_id = item['work_id']
             work_type = item['work_type']
@@ -559,7 +630,18 @@ def sync_library_index(db, root, cfg=None, clock=None, compute_hashes=False):
                 old_parts = list(existing['parts'])
                 created_at = existing.get('created_at', now)
             else:
-                item_id = new_item_id()
+                new_path_keys = {path_key(p['path']) for p in item.get('parts') or []
+                                 if p.get('path')}
+                new_file_keys = {p.get('file_key') for p in item.get('parts') or []
+                                 if p.get('file_key')}
+                item_id = None
+                if new_path_keys or new_file_keys:
+                    item_id = _claim_ingest_item_id(
+                        conn, item, new_path_keys, new_file_keys,
+                        unavailable_ids | seen_item_ids)
+                if not item_id:
+                    item_id = new_item_id()
+                unavailable_ids.add(item_id)
                 new_count += 1
                 old_parts = []
                 created_at = now

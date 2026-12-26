@@ -12,7 +12,12 @@ import os
 from pathlib import Path
 
 from javsp.file import replace_illegal_chars
-from javsp.library.fileid import normalize_path, path_key
+from javsp.library.fileid import (
+    fingerprint_file,
+    fingerprints_equal,
+    normalize_path,
+    path_key,
+)
 
 NAMING_PROFILES = ('default', 'jellyfin')
 _SUBTITLE_EXTS = ('.srt', '.ass', '.ssa', '.vtt', '.sup', '.sub', '.idx')
@@ -323,6 +328,8 @@ def preview_jellyfin_layout(items, cfg=None, root=None):
                     'part_total': len(part_paths),
                     'src': old_path,
                     'dst': new_path,
+                    'identity': fingerprint_file(old_path),
+                    'previewed_size': os.path.getsize(old_path) if os.path.isfile(old_path) else None,
                 }
                 actions.append(action)
                 item_preview['actions'].append(action)
@@ -338,6 +345,7 @@ def preview_jellyfin_layout(items, cfg=None, root=None):
                         'language': subtitle.get('language'),
                         'src': subtitle['path'],
                         'dst': sub_dst,
+                        'identity': fingerprint_file(subtitle['path']),
                     }
                     actions.append(action)
                     item_preview['actions'].append(action)
@@ -370,6 +378,22 @@ def preview_jellyfin_layout(items, cfg=None, root=None):
             for preview in previews:
                 if path_key(preview['dir']) == group_key:
                     preview['associated']['nfo']['shared'] = True
+
+    # 整批目标唯一性：多个动作指向同一目标时在写入前反馈冲突
+    by_dst = {}
+    for action in actions:
+        dst = action.get('dst')
+        if dst:
+            by_dst.setdefault(path_key(dst), []).append(action)
+    for dst_key, group in by_dst.items():
+        if len(group) <= 1:
+            continue
+        conflicts.append({
+            'type': 'duplicate_target',
+            'path': group[0]['dst'],
+            'sources': [item.get('src') for item in group],
+            'reason': '多个文件映射到同一目标路径，需先确认版本区分或拆分目录',
+        })
 
     # 路径长度检查（目录与每个目标文件）
     for action in actions:
@@ -413,7 +437,11 @@ def preview_jellyfin_layout(items, cfg=None, root=None):
 
 
 def apply_jellyfin_layout(preview, *, confirm=False, force=False):
-    """应用已预览的 Jellyfin 命名动作；必须明确确认，存在冲突时默认阻止。"""
+    """应用已预览的 Jellyfin 命名动作；必须明确确认，存在冲突时默认阻止。
+
+    确认后先一次性核对整批源文件身份、目标占用与目标唯一性；任何异常在写入前
+    整批拒绝，强制选项也不能绕过文件身份保护。执行中失败进入可恢复回滚。
+    """
     if not isinstance(preview, dict) or preview.get('profile') != 'jellyfin':
         raise ValueError('需要 preview_jellyfin_layout 生成的预览结果')
     conflicts = list(preview.get('conflicts') or [])
@@ -427,33 +455,99 @@ def apply_jellyfin_layout(preview, *, confirm=False, force=False):
         return {
             'ok': False, 'status': 'blocked',
             'applied': [], 'conflicts': conflicts,
-            'reason': '存在命名冲突，需先处理共享 NFO 或路径长度问题',
+            'reason': '存在命名冲突，需先处理共享 NFO、目标占用或路径长度问题',
         }
-    applied = []
+    # ---------- 写前整批复核（任何异常都不触碰文件） ----------
+    preflight = []
     errors = []
+    seen_dsts = {}
     for action in preview.get('actions') or []:
         src = action.get('src')
         dst = action.get('dst')
         if not src or not dst or path_key(src) == path_key(dst):
             continue
-        if not os.path.exists(src):
+        src_key = normalize_path(src)
+        dst_key = normalize_path(dst)
+        if not os.path.isfile(src_key):
             errors.append({'src': src, 'dst': dst, 'error': '源文件不存在'})
-            break
-        if os.path.exists(dst):
-            errors.append({'src': src, 'dst': dst, 'error': '目标文件已存在，拒绝覆盖'})
-            break
+            continue
+        if dst_key in seen_dsts:
+            errors.append({'src': src, 'dst': dst,
+                           'error': f'目标路径与另一动作冲突: {seen_dsts[dst_key]}'})
+            continue
+        seen_dsts[dst_key] = src_key
+        recorded = action.get('identity')
+        if not isinstance(recorded, dict) or not recorded.get('exists'):
+            errors.append({'src': src, 'dst': dst,
+                           'error': '预览缺少源文件身份，拒绝移动（请重新预览）'})
+            continue
         try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.rename(src, dst)
-            applied.append({'kind': action.get('kind'), 'src': src, 'dst': dst,
-                            'label': action.get('label')})
+            current = fingerprint_file(src_key)
         except OSError as e:
-            errors.append({'src': src, 'dst': dst, 'error': str(e)})
-            break
+            errors.append({'src': src, 'dst': dst, 'error': f'无法读取源文件身份: {e}'})
+            continue
+        if not current.get('exists') or not fingerprints_equal(recorded, current):
+            errors.append({'src': src, 'dst': dst,
+                           'error': '源文件在预览后已变化或被替换，要求重新预览'})
+            continue
+        if os.path.exists(dst_key):
+            errors.append({'src': src, 'dst': dst,
+                           'error': '目标文件已存在，拒绝覆盖'})
+            continue
+        preflight.append({'kind': action.get('kind'), 'src': src_key, 'dst': dst_key,
+                          'label': action.get('label')})
+    if errors:
+        return {
+            'ok': False, 'status': 'blocked', 'applied': [],
+            'errors': errors, 'conflicts': conflicts,
+            'reason': '写前整批复核失败，未移动任何文件',
+        }
+
+    # ---------- 统一执行；中途失败按逆序还原已移动文件 ----------
+    from javsp.core.transaction import rename_path_no_overwrite
+    applied = []
+    exec_errors = []
+    try:
+        for entry in preflight:
+            src = entry['src']
+            dst = entry['dst']
+            if os.path.exists(dst):
+                raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f'源文件不存在: {src}')
+            os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
+            rename_path_no_overwrite(src, dst)
+            applied.append(entry)
+    except Exception as e:
+        exec_errors.append({'src': locals().get('src'), 'dst': locals().get('dst'),
+                            'error': str(e)})
+        rollback_conflicts = []
+        for entry in reversed(applied):
+            try:
+                if os.path.exists(entry['dst']) and not os.path.exists(entry['src']):
+                    rename_path_no_overwrite(entry['dst'], entry['src'])
+            except Exception as re:
+                rollback_conflicts.append({
+                    'src': entry['dst'], 'dst': entry['src'],
+                    'error': f'回滚失败，需人工核对: {re}',
+                })
+        executed = len(applied)
+        if rollback_conflicts:
+            return {
+                'ok': False, 'status': 'partial', 'applied': [],
+                'errors': exec_errors + rollback_conflicts, 'conflicts': conflicts,
+                'rolled_back': max(0, executed - len(rollback_conflicts)),
+            }
+        return {
+            'ok': False, 'status': 'failed', 'applied': [],
+            'errors': exec_errors, 'conflicts': conflicts,
+            'rolled_back': executed,
+        }
     return {
-        'ok': not errors,
-        'status': 'applied' if not errors else 'partial',
-        'applied': applied,
-        'errors': errors,
+        'ok': True,
+        'status': 'applied',
+        'applied': [{'kind': e['kind'], 'src': e['src'], 'dst': e['dst'],
+                     'label': e.get('label')} for e in applied],
+        'errors': [],
         'conflicts': conflicts,
     }

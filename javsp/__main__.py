@@ -1485,14 +1485,45 @@ def _commit_stage(stage_dir, final_dir, on_published=None):
     return moved
 
 
-def _rollback_renamed_videos(movie: Movie, use_hardlink: bool):
-    """元数据提交失败时，把已移动的视频文件移回原位置"""
+def _published_video_matches(before_fp, path):
+    """确认目标仍是本次移动前记录的同一内容，再允许回滚，防止覆盖外部替换文件。"""
+    current = fingerprint_file(path)
+    if not current.get('exists'):
+        return False
+    if before_fp.get('sha256') and current.get('sha256'):
+        return before_fp.get('sha256') == current.get('sha256')
+    if before_fp.get('file_key') and current.get('file_key') == before_fp.get('file_key'):
+        return before_fp.get('size') is None or current.get('size') == before_fp.get('size')
+    # 跨盘复制：物理身份变化，但同盘移动/跨盘复制会保留大小与修改时间
+    return (before_fp.get('sha256') is None and before_fp.get('size') is not None
+            and current.get('size') == before_fp.get('size')
+            and current.get('mtime_ns') == before_fp.get('mtime_ns'))
+
+
+def _rollback_renamed_videos(movie: Movie, use_hardlink: bool, expected_identities=None):
+    """元数据提交失败时，把已移动的视频文件移回原位置；目标被替换时保留现场并返回冲突。"""
     new_paths = getattr(movie, 'new_paths', None) or []
     if len(new_paths) != len(movie.files):
-        return
-    conflicts = rollback_moved_files(list(zip(movie.files, new_paths)), use_hardlink)
+        return []
+    pairs = list(zip(movie.files, new_paths))
+    if expected_identities is not None and len(expected_identities) == len(pairs):
+        safe = []
+        conflicts = []
+        for (src, dst), before_fp in zip(pairs, expected_identities):
+            if not os.path.exists(dst):
+                continue
+            if not _published_video_matches(before_fp, dst):
+                conflicts.append(f'文件保留在 "{dst}"（已被外部替换，拒绝覆盖源 "{src}"）')
+                continue
+            safe.append((src, dst))
+        pairs = safe
+    else:
+        conflicts = []
+    remaining = rollback_moved_files(pairs, use_hardlink)
+    conflicts.extend(remaining)
     if conflicts:
         logger.error('回滚视频文件失败，请手动核对: ' + '; '.join(conflicts))
+    return conflicts
 
 
 def _cover_probe_candidates(movie):
@@ -1619,6 +1650,78 @@ def _prepare_normal_commit(journal, task_ctx, movie, stage_dir, final_abs):
     return action_id, changes, target_map, video_changes
 
 
+def _prepare_in_place_commit(journal, task_ctx, movie, stage_dir, source_dir, final_dir,
+                             move_folder):
+    """原地重刮：在任何正式写入/目录迁移前登记意图、备份与暂存产物。"""
+    run_id = task_ctx.run_id
+    item_id = getattr(movie, 'item_id', None) or movie.dvdid or movie.cid or 'unknown'
+    job_id = getattr(movie, 'job_id', None)
+    action_id = _normal_action_id(run_id, item_id)
+    existing = jobs_mod.get_action(task_ctx.db, action_id)
+    if existing and existing.get('status') in jobs_mod.COMMITTED_ACTION_STATUSES:
+        raise transaction_mod.JournalError(f'该条目的本次提交已确认，拒绝重复发布: {action_id}')
+    changes = []
+    target_map = {}
+    staged_entries = []
+    video_changes = []
+    seq = 0
+    if move_folder:
+        for src in movie.files:
+            src_abs = normalize_path(src)
+            dst_abs = normalize_path(os.path.join(final_dir, os.path.basename(src_abs)))
+            fp = fingerprint_file(src_abs)
+            seq += 1
+            change = transaction_mod.file_change_record(
+                action_id, seq, path=src_abs, target_path=dst_abs, change_type='rename_file',
+                before={**fp, 'path': src_abs},
+                expected={'exists': True, 'sha256': fp.get('sha256'), 'size': fp.get('size')})
+            changes.append(change)
+            video_changes.append(change)
+    backup_plan = f'normal-{run_id}'
+    for dirpath, _dirnames, filenames in os.walk(stage_dir):
+        for name in sorted(filenames):
+            staged = os.path.join(dirpath, name)
+            rel = os.path.relpath(staged, stage_dir)
+            dst = normalize_path(os.path.join(final_dir, rel))
+            existing_path = normalize_path(os.path.join(source_dir, rel)) if move_folder else dst
+            before = fingerprint_file(existing_path)
+            staged_fp = fingerprint_file(staged)
+            # 真正无变化（内容与大小一致）的已有文件不重复发布/覆盖
+            if (before.get('exists') and before.get('sha256') and staged_fp.get('sha256')
+                    and before.get('sha256') == staged_fp.get('sha256')
+                    and before.get('size') == staged_fp.get('size')):
+                continue
+            seq += 1
+            backup = None
+            if before.get('exists'):
+                backup = journal.create_backup(existing_path, backup_plan, action_id, seq)
+            change = transaction_mod.file_change_record(
+                action_id, seq, path=dst, target_path=dst,
+                change_type='update' if before.get('exists') else 'create',
+                before=before,
+                expected={'exists': True, 'sha256': staged_fp.get('sha256'),
+                          'size': staged_fp.get('size')},
+                backup=backup)
+            changes.append(change)
+            target_map[path_key(dst)] = change
+            staged_entries.append({'stage': staged, 'dst': dst, 'change': change,
+                                   'existed': bool(before.get('exists')),
+                                   'backup_path': backup.get('backup_path') if backup else None})
+    action = {
+        'action_id': action_id,
+        'item_id': item_id,
+        'work_id': getattr(movie, 'work_id', None),
+        'type': 'ingest',
+        'idempotency_key': f'{run_id}|{item_id}|ingest',
+        'before': {'dvdid': getattr(movie.info, 'dvdid', None),
+                   'cid': getattr(movie.info, 'cid', None),
+                   'src_files': list(movie.files),
+                   'in_place': True},
+    }
+    journal.record_intent(action, job_id, run_id, changes)
+    return action_id, changes, target_map, video_changes, staged_entries
+
+
 def RunNormalMode(all_movies, events=None, context=None):
     """普通整理模式（按 other.workers 配置并发处理多部影片）
 
@@ -1637,13 +1740,13 @@ def RunNormalMode(all_movies, events=None, context=None):
                 events = event_mod.current_log() or event_mod.new_event_log()
             cfg_now = Cfg()
             use_db = bool(getattr(getattr(cfg_now, 'storage', None), 'state_dir', None))
-            try:
+            if use_db:
+                # 正式写入必须具备可用的持久任务库；打开失败时停止，不以无提交记录方式继续
                 task_ctx = transaction_mod.create_task_context(
                     root=current_task_root() or os.getcwd(), cfg=cfg_now,
                     run_id=getattr(events, 'run_id', None), events=events,
-                    cache=storage_cache.current_cache(), with_db=use_db)
-            except Exception as e:
-                logger.warning('当前任务无法打开持久任务库，继续执行但不记录提交历史: %s', e)
+                    cache=storage_cache.current_cache(), with_db=True)
+            else:
                 task_ctx = transaction_mod.create_task_context(
                     root=current_task_root() or os.getcwd(), cfg=cfg_now,
                     run_id=getattr(events, 'run_id', None), events=events,
@@ -1761,6 +1864,10 @@ def RunNormalMode(all_movies, events=None, context=None):
         journal_video_changes = []
         commit_lock_obj = None
         commit_lock_held = False
+        rollback_conflicts = []
+        preserve_stage = False
+        in_place_source_dir = None
+        in_place_original_meta = {}
         try:
             if Cfg().summarizer.move_files:
                 # 写入任何内容前先一次性检查全部视频/分片目标以及已有文件
@@ -1778,7 +1885,21 @@ def RunNormalMode(all_movies, events=None, context=None):
             else:
                 if target_dir and os.path.normcase(os.path.abspath(target_dir)) != os.path.normcase(os.path.abspath(movie.save_dir)) and os.path.exists(target_dir):
                     raise FileExistsError(f'目标文件夹已存在: {target_dir}')
-                os.makedirs(movie.save_dir, exist_ok=True)
+                in_place_source_dir = os.path.abspath(movie.save_dir)
+                in_place_original_meta = {
+                    'nfo': os.path.basename(movie.nfo_file),
+                    'fanart': os.path.basename(movie.fanart_file),
+                    'poster': os.path.basename(movie.poster_file),
+                }
+                os.makedirs(in_place_source_dir, exist_ok=True)
+                stage_parent = os.path.dirname(in_place_source_dir) or os.getcwd()
+                os.makedirs(stage_parent, exist_ok=True)
+                # 原地重刮同样先写独立暂存目录，全部产物校验后再登记、备份并发布
+                stage_dir = tempfile.mkdtemp(prefix='.javsp_stage_', dir=stage_parent)
+                movie.save_dir = stage_dir
+                movie.nfo_file = os.path.join(stage_dir, in_place_original_meta['nfo'])
+                movie.fanart_file = os.path.join(stage_dir, in_place_original_meta['fanart'])
+                movie.poster_file = os.path.join(stage_dir, in_place_original_meta['poster'])
 
             download_started = time.perf_counter()
             try:
@@ -1881,15 +2002,7 @@ def RunNormalMode(all_movies, events=None, context=None):
                         (journal_action_id, journal_changes, journal_target_map,
                          journal_video_changes) = _prepare_normal_commit(
                             journal, task_ctx, movie, stage_dir, final_abs)
-                    movie.rename_files(use_hardlink)
-                    if journal is not None:
-                        for index, change in enumerate(journal_video_changes):
-                            after = fingerprint_file(change['target_path'])
-                            journal.record_file_published(
-                                journal_action_id, change['change_id'], task_ctx.run_id,
-                                job_id=getattr(movie, 'job_id', None),
-                                item_id=getattr(movie, 'item_id', None),
-                                after=after, index=index, path=change['target_path'])
+                    video_before = [fingerprint_file(src) for src in movie.files]
 
                     def _on_metadata_published(dst, identity):
                         if journal is None:
@@ -1904,6 +2017,16 @@ def RunNormalMode(all_movies, events=None, context=None):
                             after=fingerprint_file(dst), index=change['seq'], path=dst)
 
                     try:
+                        # 视频改名与逐文件记账纳入同一恢复边界：任何一步失败都先按身份核验回滚
+                        movie.rename_files(use_hardlink)
+                        if journal is not None:
+                            for index, change in enumerate(journal_video_changes):
+                                after = fingerprint_file(change['target_path'])
+                                journal.record_file_published(
+                                    journal_action_id, change['change_id'], task_ctx.run_id,
+                                    job_id=getattr(movie, 'job_id', None),
+                                    item_id=getattr(movie, 'item_id', None),
+                                    after=after, index=index, path=change['target_path'])
                         if journal is not None:
                             moved = _commit_stage(stage_dir, final_abs,
                                                   on_published=_on_metadata_published)
@@ -1918,16 +2041,13 @@ def RunNormalMode(all_movies, events=None, context=None):
                     except transaction_mod.SimulatedInterruption:
                         raise
                     except Exception:
-                        _rollback_renamed_videos(movie, use_hardlink)
+                        rollback_conflicts = _rollback_renamed_videos(
+                            movie, use_hardlink, video_before)
+                        if rollback_conflicts:
+                            preserve_stage = True
                         raise
                     if journal is not None:
-                        journal.record_action_committed(
-                            journal_action_id, task_ctx.run_id,
-                            job_id=getattr(movie, 'job_id', None),
-                            item_id=getattr(movie, 'item_id', None),
-                            after={'files': len(journal_changes)},
-                            result={'type': 'ingest', 'files': len(journal_changes)},
-                            changes=[c['change_id'] for c in journal_changes])
+                        # 字段证据先于最终确认落库，中断恢复后仍可从最终条目追溯到决策原因
                         try:
                             decisions = getattr(movie, 'field_decisions', None) or []
                             if decisions:
@@ -1935,6 +2055,13 @@ def RunNormalMode(all_movies, events=None, context=None):
                                     task_ctx.db, getattr(movie, 'item_id', None), decisions)
                         except Exception:
                             logger.debug('字段决策证据写入失败', exc_info=True)
+                        journal.record_action_committed(
+                            journal_action_id, task_ctx.run_id,
+                            job_id=getattr(movie, 'job_id', None),
+                            item_id=getattr(movie, 'item_id', None),
+                            after={'files': len(journal_changes)},
+                            result={'type': 'ingest', 'files': len(journal_changes)},
+                            changes=[c['change_id'] for c in journal_changes])
                         journal_action_id = None
                     _cleanup_empty_source_dir(movie, root=root_base)
                     shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1942,19 +2069,143 @@ def RunNormalMode(all_movies, events=None, context=None):
                     created_dirs = []
                     logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
                 else:
-                    normalize_in_place_folder(movie, root=root_base)
+                    # 原地重刮：暂存产物 + 可选目录迁移统一走意图/备份/逐文件发布/确认
+                    use_hardlink = Cfg().summarizer.path.hard_link
+                    source_abs = os.path.abspath(in_place_source_dir)
+                    target_abs = os.path.abspath(target_dir) if target_dir else source_abs
+                    move_folder = os.path.normcase(target_abs) != os.path.normcase(source_abs)
+                    final_dir = target_abs if move_folder else source_abs
+                    commit_lock_obj = scheduler_mod.library_commit_lock(root_base)
+                    commit_lock_obj.acquire()
+                    commit_lock_held = True
+                    task_ctx.check_cancelled()
+                    journal = _task_commit_journal(task_ctx)
+                    staged_entries = []
+                    published_entries = []
+                    if journal is not None:
+                        (journal_action_id, journal_changes, journal_target_map,
+                         journal_video_changes, staged_entries) = _prepare_in_place_commit(
+                            journal, task_ctx, movie, stage_dir, source_abs, final_dir,
+                            move_folder)
+                    else:
+                        for dirpath, _dirnames, filenames in os.walk(stage_dir):
+                            for name in sorted(filenames):
+                                staged = os.path.join(dirpath, name)
+                                rel = os.path.relpath(staged, stage_dir)
+                                dst = normalize_path(os.path.join(final_dir, rel))
+                                existing_path = (normalize_path(os.path.join(source_abs, rel))
+                                                 if move_folder else dst)
+                                staged_entries.append({
+                                    'stage': staged, 'dst': dst, 'change': None,
+                                    'existed': os.path.isfile(existing_path),
+                                    'backup_path': None,
+                                })
+                    try:
+                        if move_folder:
+                            movie.save_dir = source_abs
+                            normalize_in_place_folder(movie, root=root_base)
+                            if journal is not None:
+                                for index, change in enumerate(journal_video_changes):
+                                    journal.record_file_published(
+                                        journal_action_id, change['change_id'], task_ctx.run_id,
+                                        job_id=getattr(movie, 'job_id', None),
+                                        item_id=getattr(movie, 'item_id', None),
+                                        after=fingerprint_file(change['target_path']),
+                                        index=index, path=change['target_path'])
+                        for entry in staged_entries:
+                            dst = entry['dst']
+                            overwrite = bool(entry['existed'])
+                            after = transaction_mod.publish_staged_file(
+                                entry['stage'], dst, overwrite=overwrite)
+                            if entry.get('change'):
+                                expected = entry['change'].get('expected') or {}
+                            else:
+                                expected = fingerprint_file(entry['stage'])
+                            if expected.get('sha256') and after.get('sha256') not in (
+                                    None, expected.get('sha256')):
+                                raise RuntimeError(f'发布内容校验失败: {dst}')
+                            published_entries.append(entry)
+                            if journal is not None and entry.get('change'):
+                                journal.record_file_published(
+                                    journal_action_id, entry['change']['change_id'],
+                                    task_ctx.run_id, job_id=getattr(movie, 'job_id', None),
+                                    item_id=getattr(movie, 'item_id', None),
+                                    after=fingerprint_file(dst),
+                                    index=entry['change']['seq'], path=dst)
+                    except transaction_mod.SimulatedInterruption:
+                        raise
+                    except BaseException:
+                        # 逆序撤销已发布元数据；再尝试把整个文件夹迁回原位置
+                        for entry in reversed(published_entries):
+                            dst = entry['dst']
+                            try:
+                                if entry['existed'] and entry.get('backup_path') and os.path.isfile(
+                                        entry['backup_path']):
+                                    transaction_mod.restore_backup_file(
+                                        entry['backup_path'], dst)
+                                elif not entry['existed'] and os.path.isfile(dst):
+                                    expected = (entry['change'].get('expected')
+                                                if entry.get('change') else
+                                                fingerprint_file(entry['stage']))
+                                    transaction_mod.remove_file_verified(dst, expected)
+                            except Exception as exc:
+                                rollback_conflicts.append(f'保留 "{dst}"（回滚失败: {exc}）')
+                        if move_folder and os.path.isdir(final_dir) and not os.path.exists(source_abs):
+                            try:
+                                os.rename(final_dir, source_abs)
+                            except OSError as exc:
+                                rollback_conflicts.append(
+                                    f'保留目录 "{final_dir}"（迁移回滚失败: {exc}）')
+                        if rollback_conflicts:
+                            preserve_stage = True
+                        raise
+                    if journal is not None:
+                        try:
+                            decisions = getattr(movie, 'field_decisions', None) or []
+                            if decisions:
+                                matcher_mod.persist_field_decisions(
+                                    task_ctx.db, getattr(movie, 'item_id', None), decisions)
+                        except Exception:
+                            logger.debug('字段决策证据写入失败', exc_info=True)
+                        journal.record_action_committed(
+                            journal_action_id, task_ctx.run_id,
+                            job_id=getattr(movie, 'job_id', None),
+                            item_id=getattr(movie, 'item_id', None),
+                            after={'files': len(journal_changes), 'in_place': True},
+                            result={'type': 'ingest', 'files': len(journal_changes),
+                                    'in_place': True},
+                            changes=[c['change_id'] for c in journal_changes])
+                        journal_action_id = None
+                    movie.save_dir = final_dir
+                    movie.nfo_file = os.path.join(final_dir, in_place_original_meta['nfo'])
+                    movie.fanart_file = os.path.join(final_dir, in_place_original_meta['fanart'])
+                    movie.poster_file = os.path.join(final_dir, in_place_original_meta['poster'])
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    stage_dir = None
+                    created_dirs = []
                     logger.info(f'整理完成 [{movie.dvdid or movie.cid}]，相关文件已保存到: {movie.save_dir}\n')
             except BaseException as e:
                 event_mod.emit_stage(events, movie, 'commit', commit_started, 'failed', error_type=type(e).__name__)
                 raise
             event_mod.emit_stage(events, movie, 'commit', commit_started, 'ok')
+            # 正式提交和必要清理完成后先释放每库提交锁，再执行可取消的抓取间隔等待
+            if commit_lock_held and commit_lock_obj is not None:
+                try:
+                    commit_lock_obj.release()
+                except RuntimeError:
+                    pass
+                commit_lock_held = False
 
             if Cfg().crawler.sleep_after_scraping > Duration(0):
                 time.sleep(Cfg().crawler.sleep_after_scraping.total_seconds())
             return movie
         except BaseException as e:
             if stage_dir:
-                shutil.rmtree(stage_dir, ignore_errors=True)
+                if preserve_stage:
+                    logger.error('视频回滚不完整，保留暂存目录供恢复核对: %s; %s',
+                                 stage_dir, '; '.join(rollback_conflicts))
+                else:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
             _remove_empty_dirs(created_dirs)
             if journal is not None and journal_action_id is not None and not isinstance(
                     e, (transaction_mod.SimulatedInterruption, KeyboardInterrupt,
@@ -1963,7 +2214,8 @@ def RunNormalMode(all_movies, events=None, context=None):
                     journal.record_action_failed(
                         journal_action_id, task_ctx.run_id,
                         job_id=getattr(movie, 'job_id', None),
-                        item_id=getattr(movie, 'item_id', None), error=e, status='failed')
+                        item_id=getattr(movie, 'item_id', None), error=e,
+                        status='needs_review' if preserve_stage else 'failed')
                 except Exception:
                     pass
             raise
@@ -2287,10 +2539,10 @@ def entry():
                 root=root, cfg=Cfg(), run_id=session.run_id, events=session,
                 cache=cache_store, with_db=True)
         except Exception as e:
-            logger.warning('任务库不可用，本次整理不记录提交历史: %s', e)
-            task_ctx = transaction_mod.create_task_context(
-                root=root, cfg=Cfg(), run_id=session.run_id, events=session,
-                cache=cache_store, with_db=False)
+            # 缓存库仍可降级绕过；正式写入所需的持久任务库不可用时停止，避免无记录改动媒体
+            logger.error('任务库不可用，已停止整理（需要可用的提交记录库）: %s', e)
+            session.finish_run('failed', error_type=type(e).__name__)
+            sys.exit(1)
 
         print(f'扫描影片文件...')
         recognized = scan_movies(root, events=session)

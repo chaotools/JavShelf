@@ -87,7 +87,7 @@
 ## 7. 阶段 C 补充（C01–C11）
 
 - 普通整理（`RunNormalMode` / CLI 入口）在显式任务上下文与状态目录可用时，与维护动作共享同一 `library.db` 提交记录（runs/jobs/actions/file_changes/events）；发布前写意图、逐文件发布记账、全部核对后再确认。发布后/确认前中断，重启核对只补记一次已确认变更；失败与仅预览不产生确认事件。详见 [阶段 C 发布说明](./releases/phase-c.md)。
-- `library.db` 追加 v4 迁移（`field_decisions`、`actors`、`actor_aliases`、`credits`、`media_streams`）；v1–v3 脚本保持不变，升级前仍生成并校验 `backups/` 快照。旧版程序不读取新表，但不要由旧版写入较新结构库。
+- `library.db` 追加 v4 迁移（`field_decisions`、`actors`、`actor_aliases`、`credits`、`media_streams`）；v1–v3 脚本保持不变，升级前仍生成并校验 `backups/` 快照。B 版程序会因 `user_version=4` 抛出 `SchemaTooNewError` 拒绝打开；回切必须停写保全 v4 库与备份，把 v3 快照复制到独立空状态目录验证后由 B 版打开，且快照只能恢复迁移时点数据、不能自动撤销此后的媒体变更（详见 `docs/releases/phase-c.md` 第 5 节）。
 - 缓存库连接在工作线程结束时释放，避免连接数随影片数增长；并发首次初始化由进程内/跨进程锁串行。图片缓存带归属标记且只清理可证实属于缓存的布局文件，`images/` 下人工文件不会自动删除。容量统计按 UTF-8 字节计算。
 - 演员显示名修改会写 `backups/actors/<plan_id>/` 的 NFO 前置备份并记录到 `plans(kind='actor_rename')`，可用 `undo_actor_display_rename` 恢复显示名、关系与锁定值；目录改名独立确认，不随显示名修改自动发生。
 - FFprobe 只读探测结果按分片/文件身份与探测版本缓存在 `media_streams`；缺 FFprobe 时明确降级，超时/取消会终止子进程。重复检测全程只读，硬链接合并且不重复计算空间。

@@ -104,3 +104,76 @@
 - 改动：`tools/bench.py` 新增 `c_stage_quality` 场景与汇总（重复/硬链接、命名、FFprobe 降级、演员不自动合并、流水线终态），并明确标注热缓存无网络样本与网络失败样本；CI workflow 增加 C 阶段质量测试步骤；新增 `docs/releases/phase-c.md` 与本记录；A 补测进入仓库离线测试。
 - 验证：全量测试 **301 passed**（原 10 个既有测试文件 122 项 + 离线测试 179 项，含原有离线 115 项、A 补测 19 项与 C 阶段 45 项；无失败、无跳过）；`library_drill` 八步通过；`c_stage_quality` 全部通过；性能对照与差异原因已记录在发布说明（请求数/字段摘要不变，本地离线耗时上升，未达吞吐目标故默认仍为串行调度）。
 - 回切：按发布说明关闭实验策略/流水线与新模板，保留数据样本与可用版本。
+
+
+## 独立验收修复 R01–R12（针对 7f9918c 评审）
+
+> 本轮仅修复阶段 C 验收问题；保留 A/B 与既有 C 功能。全量 `334 passed`（原 301 项 + 评审补测 24 项 + 补充边界 9 项），无跳过、无降低断言。评审提供的 `test_phase_c_review.py` 原样纳入 `unittest/offline/`。
+
+### R01 C08 演员撤销整批核验（fail-closed）
+- 改动：`javsp/library/actors.py`：应用时持久化每个 NFO 的 `before_sha256`、`backup_sha256`、`after_sha256`、`changed`；撤销前一次性校验 NFO 现状摘要、备份存在与摘要、演员显示名及全部选中关系快照；任一项异常或旧计划缺少写后摘要证据时抛出 `ActorRenameConflictError`，不写任何文件/数据库；恢复写入采用原子临时文件替换，失败时回滚已写文件。
+- 测试：`test_phase_c_review.py::test_actor_undo_fails_closed`（normal/external_edit/missing_backup/damaged_backup）通过；`test_c08_actor_registry.py` 及补充 `test_actor_undo_second_file_conflict_keeps_first_unchanged`、`test_actor_undo_legacy_plan_without_after_hash_is_rejected` 通过。
+- 风险/回切：旧计划撤销可能由“跳过检查”变为拒绝，需人工核对/重新生成计划；不修改媒体目录即无残留。回切可还原 `actors.py`，旧计划仍可读取，但不再持久化新摘要。
+
+### R02 C04 大视频恢复身份核验
+- 改动：`javsp/core/recovery.py` 新增 `_rename_identity_matches`：优先比对发布后记录的 `file_key`、大小、修改时间与可用完整摘要；无发布后记录时同盘移动/硬链接按物理身份、跨盘复制按大小+修改时间+可用摘要核验，无法确认返回不确定；`_classify_change` 对 `rename_file` 叠加该核验，不确定进入 `needs_review` 且不补记成功事件。
+- 测试：`test_recovery_checks_actual_video_identity`（64B/17MiB、正常/替换）通过；补充 `test_recovery_large_same_inode_in_place_edit_needs_review`、`test_recovery_hardlink_video_commits_once` 通过。
+- 风险/回切：真跨盘大文件若未保留 mtime 且无摘要会在恢复时进入人工核对（安全降级）；不参与正常整理全量读取大视频。回切移除身份叠加检查即回到大小/摘要核验，但会重新暴露同尺寸替换风险。
+
+### R03 C04 视频移走后记账失败的可回滚/保留现场
+- 改动：`javsp/__main__.py`：视频改名与逐文件登记纳入同一恢复边界；回滚前核验目标仍是原身份（`_published_video_matches`），替换则保留现场并返回冲突；冲突时保留暂存目录、动作标记 `needs_review`，不清理证据；普通回滚成功会还原源文件且无成功事件。
+- 测试：`test_journal_error_after_video_publish` 通过；补充 `test_multipart_second_record_failure_restores_all_sources` 通过。
+- 风险/回切：源路径被外部占用时保留目标/暂存等待人工核对，不强行覆盖；回切可去除身份预检，但可能把外部替换文件回滚回源目录。
+
+### R04 C04 任务库不可用时停止正式写入
+- 改动：`javsp/__main__.py`：CLI `entry` 与 `RunNormalMode` 在显式配置状态目录但任务库打开/迁移失败时明确报错停止，不再以无提交历史模式继续改动媒体；缓存库仍可在不可用时降级绕过。只读维护入口不受影响。
+- 测试：`test_cli_requires_usable_journal_for_write`（正常库/`user_version=99`）通过；补充 `test_entry_stops_when_task_state_dir_unavailable` 通过。
+- 测试调整：`test_db_migrations.py::test_entry_bypasses_unavailable_cache_and_keeps_results` 原用“状态目录是文件”同时让缓存与任务库不可用；为符合 R04 契约，改为独立可用状态目录下占用 `cache.db` 路径模拟缓存不可用，仍断言缓存降级、结果一致且无 `cache.db` 泄漏，并新增任务库 `library.db` 存在断言（等价且更强的安全断言）。
+- 回切：回退 `entry`/`RunNormalMode` 异常分支即恢复旧降级行为，但任务库不可用时将再次无提交记录写入。
+
+### R05 C10 Jellyfin 布局预览/应用复核与整批保护
+- 改动：`javsp/library/naming.py`：预览动作记录源文件身份（`identity`），预览检测整批目标重复冲突；应用前一次性核验全部源身份未变化、目标未占用、目标唯一，任何异常零改动拒绝；写前冲突/身份不符返回 `blocked`，执行中失败逆序回滚已移动文件并返回 `failed`/`partial`；`force` 不能绕过身份核验。
+- 测试：`test_layout_rechecks_all_files_before_moving`（normal/replaced/collision/late_subtitle）通过；`test_c10_naming_profiles.py` 通过；补充 `test_force_cannot_bypass_layout_identity_protection` 通过。
+- 风险/回切：预览后源文件发生合法变化也需重新预览（fail-safe）；回切仅影响 `apply_jellyfin_layout`，默认命名模板不变。
+
+### R06 C11 回切文档更正与演练
+- 改动：`docs/releases/phase-c.md` 第 5 节与 `docs/recovery.md`：明确 B 版 `Database.prepare()` 对 `user_version=4` 会抛 `SchemaTooNewError`，回切须停写保全 v4 库/备份/暂存、在独立空状态目录用 v3 快照（`backups/library-v3-*.db`）恢复并验证，快照只恢复迁移时点数据，不能自动撤销之后媒体变更；将演练纳入发布流程。
+- 实测：用 `git archive 02b1d8b` 的 B 版创建 v3 → C 版打开迁移 v4 并产生并校验 `library-v3-*.db` → 复制快照到独立状态目录 → B 版打开恢复目录得到版本 3 且 `integrity_check=ok`；B 版直接打开 v4 副本得到 `SchemaTooNewError`。
+- 回切：回退文档仅影响说明，无代码风险。
+
+### R07 C04 原地重刮纳入提交记录
+- 改动：`javsp/__main__.py`：`move_files=False` 同样先写独立暂存目录（封面/海报/剧照/NFO/JSON），提交时登记意图与逐文件期望、对覆盖文件创建备份、可选目录迁移与逐文件发布纳入同一恢复边界，最后确认 `action_committed`；内容与大小均未变化的文件跳过重复发布；字段决策证据先于最终确认落库；无任务库时保留原暂存发布兼容路径。
+- 测试：`test_normal_writes_have_one_commit`（move True/False）通过；旧原地重刮/提交安全/回归套件（`test_javsp_commit_safety.py`、`test_javsp_followup.py`、`test_javsp_review.py` 等）通过。
+- 风险/回切：原地重刮现在依赖暂存目录所在卷可写；目录迁移失败或发布失败按备份/身份回滚并保留现场；回切可恢复原直接写入路径，但会失去提交记录与备份保护。
+
+### R08 C04/C07 整理动作/字段证据与最终索引条目关联
+- 改动：`javsp/library/index.py`：同步索引创建新条目前优先认领同一编号、同路径/物理身份匹配的已登记/已提交 ingest 动作 `item_id`（仅限 intent/committed/partial/published/running/needs_review 状态）；`javsp/__main__.py`：字段决策证据在 `record_action_committed` 前持久化，保证中断恢复后仍可追溯。
+- 测试：`test_ingest_decisions_resolve_after_index` 通过；补充 `test_recovery_decisions_resolve_after_index`、`test_recovery_hardlink_video_commits_once` 通过；`test_library_index.py` 同号多版本/改名复用通过。
+- 风险/回切：认领依据为动作来源编号与最终路径/物理身份，失败/取消动作不认领；回切只影响新索引条目 ID，不破坏既有 items/actions 记录。
+
+### R09 C09 重复检测纳入字幕类型/语言/内容
+- 改动：`javsp/library/duplicates.py`：`_subtitle_signature` 逐字幕计算后缀类型/扩展名/大小/完整 SHA-256；无法读取的字幕带路径标记不确定，不判完全重复。
+- 测试：`test_subtitle_content_is_part_of_duplicate_check`（同内容/不同内容）通过；`test_c09_media_probe.py` 通过。
+- 风险/回切：字幕读取增加少量 IO；不可读字幕会保守不判重复；回切回退签名算法即可，算法版本记录于报告。
+
+### R10 C09 探测子进程大输出排空
+- 改动：`javsp/services/probe.py`：`_default_runner` 在子进程运行期间用带超时的 `communicate` 循环持续排空 stdout/stderr，超时/取消后终止并回收子进程，保留截止时间与取消语义。
+- 测试：`test_probe_drains_pipes_while_child_runs`（64B/256KiB）通过；补充 `test_probe_drains_large_stderr_while_child_runs` 通过；未安装 FFprobe 的降级路径与真实媒体流未在本机验证（已知限制）。
+- 风险/回切：仍依赖子进程管道实现；回切旧轮询实现会重新引入大输出阻塞风险。
+
+### R11 C05 站点并发上限动态生效
+- 改动：`javsp/core/scheduler.py`：`SiteLimiter` 改为条件变量 + 每站活动计数，配置更新立即对已有站点生效；调低上限后新请求等待直到活动数低于新上限，已在执行请求正常结束，避免新旧信号量并存造成双倍并发；保留取消等待响应。
+- 测试：`test_site_limit_applies_to_existing_site_after_config_change`（初始 1/3 调为 1）通过；`test_c05_pipeline_limits.py` 通过。
+- 风险/回切：高并发下条件变量唤醒竞争开销很小；回切信号量实现会恢复配置切换竞态。
+
+### R12 C05 抓取等待不再持有整库提交锁
+- 改动：`javsp/__main__.py`：正式提交与必要清理完成后立即释放每库提交锁，再执行 `sleep_after_scraping` 可取消等待；原地模式共用同一释放路径。
+- 测试：`test_throttle_outside_library_lock` 通过；提交边界/并发锁旧测试通过。
+- 风险/回切：等待期间其他任务可进入提交区，属于预期吞吐改善；回切会重新把等待放入锁内。
+
+### 本轮验证记录
+- 全量回归（从 C 盘临时工作目录运行，规避 D 盘剩余空间不足导致 `test_file.py` 稀疏文件创建失败）：`334 passed`，含原 10 个既有测试文件 + 全部离线测试（原有 115 + A 补测 19 + 阶段 C 45 + 评审补测 24 + 补充边界 9）；无失败、无跳过。
+- 基准/演练：`library_drill` 8 项通过、`c_stage_quality` 5 项通过；`small_batch`/`fault_injection` 各 workers 轮次清单一致（24/24，故障注入 4/8 失败样本三轮一致）；`strategy_compare` full/balanced/fast 请求数 32/16/8，`cache_rounds` disabled/cold/hot 请求 8/8/0。
+- EXE：在 C 盘临时目录 cx_Freeze 构建 `JavSP.exe`/`JavSP-GUI.exe` 成功；EXE 冒烟正常样本退出 0、写出 1 个 NFO 且 `actions=[('ingest','committed')]`，`user_version=99` 样本退出 1、源视频保留、无 NFO；GUI 未做完整交互验收。
+- 回切演练：见 R06。
+- 未覆盖/限制：未接真实站点、真实翻译模型、真实 Jellyfin/真实 NAS；本机未安装 FFprobe，仅验证降级/模拟输出；EXE 使用 Python 3.12 环境构建，未在本机另跑 3.10/3.11 双环境（评审方环境数据另计）。

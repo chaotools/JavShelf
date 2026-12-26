@@ -110,9 +110,21 @@ $env:QT_QPA_PLATFORM = "offscreen"
 ## 5. 回切说明
 
 - 关闭可选能力：将 `crawler.strategy` 保持/切回 `full`，`storage.cache_enabled: false`，`summarizer.path.naming_profile: default`，`other.max_site_concurrency: 0`；翻译引擎可置空或保留原配置。
-- 关闭 C 阶段写入：停止执行维护/普通整理入口，保留 `library.db`、`backups/`、`staging/` 与未决事务；核对 `history` 中 `needs_review` 与未执行项后再交回旧版本。
-- 若需回滚代码到 A/B 基线提交，可直接切回 `02b1d8b`；v4 新增表不会阻止旧版只读/正常使用，但旧版不会使用 `naming_profile` 等新键（YAML 多余键不影响既有解析）。已确认的提交可用现有 `--action undo-plan` 或人工备份恢复；媒体文件未因本次升级被强制移动/改名。
+- 关闭 C 阶段写入：停止执行维护/普通整理入口，保留当前 v4 `library.db`、`backups/`、`staging/` 与未决事务；先用当前版本 `--action history --json` 与恢复核对确认未决动作及 `needs_review`，记录升级后发生的媒体变更与动作历史后再考虑回切。
+- **任务库回切到 B 版（`02b1d8b`）需要恢复 v3 快照，旧版不能直接打开 v4 库**：B 版 `Database.prepare()` 遇到高于其最新版本（v3）的 `user_version` 会抛出 `SchemaTooNewError`。升级时生成的 v3 快照位于状态目录 `backups/`（文件名为 `library-v3-<UTC时间>.db` 等，含迁移前校验）。正确步骤：
+  1. 停写并保全当前 v4 `library.db`（连同 `-wal/-shm`）及整个 `backups/`、`staging/`，不要原地覆盖唯一副本；
+  2. 在**独立空状态目录**的 `backups/` 中放置 v3 快照，另复制为 `library.db`，用 B 版仅执行打开/核对（或 `PRAGMA integrity_check`）确认 `user_version=3` 且可读，再在其上运行 B 版 CLI/GUI；
+  3. 单独比对升级后的媒体文件变化与 `actions/file_changes` 历史：快照只包含迁移时点的数据，**不能自动撤销升级后已发生的媒体变更**，这些变更需按动作历史/备份人工核对或重新执行；
+  4. 将“v3 快照在独立状态目录可被 B 版打开并核对历史”纳入每次升级/回切演练，不直接用 B 版打开仍在写的 v4 唯一副本。
+- 已确认的提交可用现有 `--action undo-plan` 或人工备份恢复；媒体文件未因本次升级被强制移动/改名；旧版不识别 `naming_profile` 等新 YAML 键但不影响既有解析。
 - 演员显示名更名可用 `undo_actor_display_rename` 撤销；目录改名始终需要单独确认，回切前先核对目录状态。
+
+## 7. 独立验收修复（R01–R12，基于 7f9918c 评审）
+
+- 已处理评审 15 项失败场景与文档回切问题：R01 演员撤销整批 fail-closed 与摘要持久化；R02 大视频恢复身份核验（同盘/硬链接/跨盘复制区分，不确定不确认）；R03 视频记账失败纳入恢复边界、按身份回滚并保留现场；R04 任务库不可用时 CLI/普通整理停止写入（缓存仍可降级）；R05 Jellyfin 布局预览绑定文件身份、写前整批复核/冲突零改动、强制不绕过身份；R06 更正 B 版无法打开 v4 库的回切说明并完成 v3 快照独立恢复演练；R07 原地重刮走暂存/备份/意图/确认；R08 最终索引条目沿用整理动作与字段证据 ID；R09 重复检测比较字幕语言/类型/内容摘要；R10 探测子进程边运行边排空输出；R11 站点并发上限动态生效；R12 抓取间隔等待前释放每库提交锁。
+- 修复后全量测试 **334 passed**（原 301 + 评审补测 24 + 补充边界 9），无失败/跳过；`test_phase_c_review.py` 原样纳入离线测试。`test_db_migrations.py` 的入口缓存降级用例已随 R04 契约改为“缓存路径不可用但任务库可用”，保留原缓存降级断言并新增 `library.db` 存在断言。
+- 基准/演练：`library_drill` 8 项、`c_stage_quality` 5 项通过；`small_batch`/`fault_injection` 清单一致；策略与缓存请求数符合预期。EXE 在 Python 3.12 环境构建并完成正常/高版本任务库冒烟；B→C 迁移生成 v3 快照在独立状态目录由 B 版打开验证 `version=3` 且 `integrity_check=ok`，B 版直接打开 v4 抛 `SchemaTooNewError`。
+- 已知限制：未接真实站点/翻译模型/Jellyfin/真实 NAS，本机无 FFprobe 仅验证降级与子进程管道；详见 `docs/development-log-c.md` 的逐项记录与回切方式。
 
 ## 6. 已知限制与后续
 

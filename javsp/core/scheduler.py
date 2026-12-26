@@ -13,53 +13,55 @@ from javsp.core.transaction import CancelToken, TaskCancelled
 
 
 class SiteLimiter:
-    """按站点限制同时进行的请求数量；limit<=0 表示不限制。"""
+    """按站点限制同时进行的请求数量；limit<=0 表示不限制。
+
+    使用条件变量维护每站活动计数，配置变更立即对已有站点和新请求生效：
+    调低上限时已在执行的请求正常结束，新请求等待直到活动数低于新上限，
+    不会因替换信号量产生新旧两组并发同时运行。
+    """
 
     def __init__(self, default_limit: int = 0):
         self.default_limit = max(0, int(default_limit or 0))
-        self._lock = threading.Lock()
-        self._semaphores = {}
+        self._cond = threading.Condition(threading.Lock())
         self._limits = {}
+        self._active = {}
 
     def configure(self, site_limits=None, default_limit=None):
-        with self._lock:
+        with self._cond:
             if default_limit is not None:
                 self.default_limit = max(0, int(default_limit or 0))
             for site, limit in (site_limits or {}).items():
                 self._limits[str(site)] = max(0, int(limit or 0))
-                self._semaphores.pop(str(site), None)
+            # 上限调高时唤醒等待者；调低时新请求按新上限判断
+            self._cond.notify_all()
 
-    def _semaphore_for(self, site):
-        site = str(site)
-        limit = self._limits.get(site, self.default_limit)
-        if limit <= 0:
-            return None, 0
-        with self._lock:
-            sem = self._semaphores.get(site)
-            if sem is None:
-                sem = threading.BoundedSemaphore(limit)
-                self._semaphores[site] = sem
-            return sem, limit
+    def _limit_for(self, site):
+        return self._limits.get(str(site), self.default_limit)
 
     @contextlib.contextmanager
     def slot(self, site, cancel_token: CancelToken | None = None):
-        sem, _limit = self._semaphore_for(site)
-        if sem is None:
-            if cancel_token is not None:
-                cancel_token.raise_if_cancelled()
-            yield
-            return
+        site = str(site)
         acquired = False
-        while not acquired:
-            if cancel_token is not None:
-                cancel_token.raise_if_cancelled()
-            acquired = sem.acquire(timeout=0.05)
+        with self._cond:
+            while True:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                limit = self._limit_for(site)
+                active = self._active.get(site, 0)
+                if limit <= 0 or active < limit:
+                    self._active[site] = active + 1
+                    acquired = True
+                    break
+                self._cond.wait(timeout=0.05)
         try:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             yield
         finally:
-            sem.release()
+            if acquired:
+                with self._cond:
+                    self._active[site] = max(0, self._active.get(site, 0) - 1)
+                    self._cond.notify_all()
 
 
 _library_commit_locks = {}

@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -623,14 +624,20 @@ def rename_actor_display(db, actor_id, new_display_name, item_ids=None, *, apply
             backup_path = str(backup_dir / f'{index:03d}_{os.path.basename(path)}')
             Path(backup_path).write_bytes(Path(path).read_bytes())
             before_sha = sha256_file(path)
+        backup_sha = None
+        if backup_path:
+            backup_sha = sha256_file(backup_path)
         nfo_records.append({
             'item_id': update['item_id'],
             'nfo_file': path,
             'backup_path': backup_path,
             'before_sha256': before_sha,
+            'backup_sha256': backup_sha,
             'old_name': update['old_name'],
             'new_name': update['new_name'],
             'index': index,
+            'changed': False,
+            'after_sha256': None,
         })
     plan = {
         'plan_id': plan_id,
@@ -672,6 +679,8 @@ def rename_actor_display(db, actor_id, new_display_name, item_ids=None, *, apply
             record['changed'] = bool(changed)
             if os.path.isfile(record['nfo_file']):
                 record['after_sha256'] = sha256_file(record['nfo_file'])
+        plan['actor_rename']['nfo'] = nfo_records
+        plan_mod.save_plan(db, plan, kind='actor_rename', now=now)
         plan_mod.update_plan_status(
             db, plan_id, 'applied',
             result={'ok': True, 'actor_id': actor_id, 'new_display_name': new_name,
@@ -711,8 +720,115 @@ def rename_actor_display(db, actor_id, new_display_name, item_ids=None, *, apply
     }
 
 
+def _atomic_write_bytes(path, content: bytes):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.javsp_tmp_', dir=str(target.parent))
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(content)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.remove(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_actor_undo_batch(db, data):
+    """一次性核对整批 NFO 现状、备份摘要及演员/关系仍对应本次修改。"""
+    actor_id = data.get('actor_id')
+    old_name = data.get('old_display_name')
+    new_name = data.get('new_display_name')
+    conflicts = []
+    actor = get_actor(db, actor_id)
+    if actor is None:
+        conflicts.append({'type': 'actor_missing', 'actor_id': actor_id,
+                          'reason': '演员记录不存在或已被合并'})
+    elif actor.get('display_name') != new_name:
+        conflicts.append({
+            'type': 'actor_changed', 'actor_id': actor_id,
+            'expected': new_name, 'actual': actor.get('display_name'),
+            'reason': '演员显示名在本次修改后又发生变化',
+        })
+    conn = db.connection()
+    for credit in data.get('credits') or []:
+        row = conn.execute(
+            'SELECT * FROM credits WHERE item_id = ? AND actor_id = ? AND role = ?',
+            (credit.get('item_id'), actor_id, credit.get('role'))).fetchone()
+        if row is None:
+            conflicts.append({
+                'type': 'credit_missing', 'item_id': credit.get('item_id'),
+                'role': credit.get('role'), 'reason': '作品关系已不存在',
+            })
+        elif row['display_name_snapshot'] != new_name:
+            conflicts.append({
+                'type': 'credit_changed', 'item_id': credit.get('item_id'),
+                'role': credit.get('role'), 'expected': new_name,
+                'actual': row['display_name_snapshot'],
+                'reason': '作品关系的显示名快照在本次修改后又发生变化',
+            })
+    for record in data.get('nfo') or []:
+        path = record.get('nfo_file')
+        # 旧版计划没有持久化写后/备份摘要，证据不全时拒绝修改现状
+        if 'after_sha256' not in record or 'changed' not in record:
+            conflicts.append({
+                'type': 'evidence_missing', 'path': path,
+                'reason': '计划缺少写后文件摘要，无法确认 NFO 现状',
+            })
+            continue
+        before_sha = record.get('before_sha256')
+        after_sha = record.get('after_sha256')
+        backup = record.get('backup_path')
+        if before_sha is not None:
+            if not backup or not os.path.isfile(backup):
+                conflicts.append({
+                    'type': 'backup_missing', 'path': path, 'backup_path': backup,
+                    'reason': 'NFO 前置备份丢失，无法安全撤销',
+                })
+            else:
+                try:
+                    backup_sha = sha256_file(backup)
+                except OSError:
+                    backup_sha = None
+                expected_backup_sha = record.get('backup_sha256') or before_sha
+                if backup_sha != before_sha or backup_sha != expected_backup_sha:
+                    conflicts.append({
+                        'type': 'backup_corrupt', 'path': path, 'backup_path': backup,
+                        'reason': 'NFO 前置备份摘要不匹配（备份损坏或被改写）',
+                    })
+        elif backup:
+            conflicts.append({
+                'type': 'evidence_missing', 'path': path, 'backup_path': backup,
+                'reason': '无前置摘要却存在备份路径，证据不一致',
+            })
+        if path and os.path.isfile(path):
+            try:
+                current_sha = sha256_file(path)
+            except OSError:
+                current_sha = None
+            if after_sha is None or current_sha != after_sha:
+                conflicts.append({
+                    'type': 'nfo_changed', 'path': path,
+                    'expected': after_sha, 'actual': current_sha,
+                    'reason': 'NFO 在本次修改后已被外部编辑',
+                })
+        elif after_sha is not None:
+            conflicts.append({
+                'type': 'nfo_missing', 'path': path,
+                'expected': after_sha, 'actual': None,
+                'reason': 'NFO 在本次修改后缺失',
+            })
+    return conflicts
+
+
 def undo_actor_display_rename(db, plan_id, *, clock=None):
-    """撤销演员显示名修改：恢复演员、选中关系与 NFO；锁定值保持不变。"""
+    """撤销演员显示名修改：恢复演员、选中关系与 NFO；锁定值保持不变。
+
+    撤销前整批核验文件现状、备份摘要与演员/关系；任一项异常整批拒绝，
+    不修改任何文件或数据库，旧计划证据不全时同样拒绝。
+    """
     now = _now(clock)
     plan = plan_mod.load_plan(db, plan_id)
     data = plan.get('actor_rename') or {}
@@ -724,29 +840,61 @@ def undo_actor_display_rename(db, plan_id, *, clock=None):
         raise ActorRenameConflictError(f'计划状态不可撤销: {plan.get("status")}')
     actor_id = data['actor_id']
     old_name = data['old_display_name']
-    new_name = data['new_display_name']
-    conflicts = []
-    for record in data.get('nfo') or []:
-        path = record.get('nfo_file')
-        if record.get('after_sha256') and os.path.isfile(path):
-            if sha256_file(path) != record['after_sha256']:
-                conflicts.append({'type': 'nfo_changed', 'path': path})
+    conflicts = _validate_actor_undo_batch(db, data)
     if conflicts:
-        raise ActorRenameConflictError(f'NFO 在修改后被外部变更，拒绝撤销: {conflicts[0]["path"]}')
-    for record in data.get('nfo') or []:
-        backup = record.get('backup_path')
-        path = record.get('nfo_file')
-        if backup and os.path.isfile(backup):
-            Path(path).write_bytes(Path(backup).read_bytes())
-    with db.write() as conn:
-        conn.execute('UPDATE actors SET display_name = ?, updated_at = ? WHERE actor_id = ?',
-                     (old_name, now, actor_id))
-        for credit in data.get('credits') or []:
-            conn.execute(
-                'UPDATE credits SET display_name_snapshot = ?, updated_at = ? '
-                'WHERE actor_id = ? AND item_id = ? AND role = ?',
-                (credit['old_display_name'], now, actor_id,
-                 credit['item_id'], credit['role']))
+        first = conflicts[0]
+        raise ActorRenameConflictError(
+            f'撤销前校验失败，整批拒绝并保留现状（{first.get("type")}: '
+            f'{first.get("path") or first.get("actor_id") or first.get("item_id")}，'
+            f'共 {len(conflicts)} 项）')
+    restores = []
+    restored = []
+    try:
+        for record in data.get('nfo') or []:
+            backup = record.get('backup_path')
+            path = record.get('nfo_file')
+            before_sha = record.get('before_sha256')
+            if not backup or before_sha is None:
+                continue
+            content = Path(backup).read_bytes()
+            if hashlib.sha256(content).hexdigest() != before_sha:
+                raise ActorRenameConflictError(f'NFO 前置备份摘要不匹配: {backup}')
+            restores.append((normalize_path(path), content))
+        for path, content in restores:
+            current = Path(path).read_bytes() if os.path.isfile(path) else None
+            _atomic_write_bytes(path, content)
+            restored.append((path, current))
+        with db.write() as conn:
+            conn.execute('UPDATE actors SET display_name = ?, updated_at = ? WHERE actor_id = ?',
+                         (old_name, now, actor_id))
+            for credit in data.get('credits') or []:
+                conn.execute(
+                    'UPDATE credits SET display_name_snapshot = ?, updated_at = ? '
+                    'WHERE actor_id = ? AND item_id = ? AND role = ?',
+                    (credit['old_display_name'], now, actor_id,
+                     credit['item_id'], credit['role']))
+    except ActorRenameConflictError:
+        for path, previous in reversed(restored):
+            try:
+                if previous is None:
+                    if os.path.isfile(path):
+                        os.remove(path)
+                else:
+                    _atomic_write_bytes(path, previous)
+            except OSError:
+                pass
+        raise
+    except BaseException:
+        for path, previous in reversed(restored):
+            try:
+                if previous is None:
+                    if os.path.isfile(path):
+                        os.remove(path)
+                else:
+                    _atomic_write_bytes(path, previous)
+            except OSError:
+                pass
+        raise
     plan_mod.update_plan_status(
         db, plan_id, 'undone',
         result={'ok': True, 'actor_id': actor_id, 'restored_display_name': old_name},

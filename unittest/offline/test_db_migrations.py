@@ -401,13 +401,15 @@ def entry_sandbox(tmp_path, monkeypatch):
 
 def test_entry_bypasses_unavailable_cache_and_keeps_results(entry_sandbox, tmp_path, monkeypatch, caplog):
     cfg = entry_sandbox.cfg
-    blocked_disabled = tmp_path / 'blocked_disabled'
-    blocked_enabled = tmp_path / 'blocked_enabled'
-    blocked_disabled.write_text('x', encoding='utf-8')
-    blocked_enabled.write_text('x', encoding='utf-8')
+    # 缓存不可用降级保留：任务库仍需可用（R04），因此用独立目录分别模拟缓存禁用与缓存路径被占用
+    disabled_state = tmp_path / 'state_disabled'
+    disabled_state.mkdir()
+    unavailable_state = tmp_path / 'state_unavailable'
+    unavailable_state.mkdir()
+    (unavailable_state / 'cache.db').mkdir()  # 占用缓存库路径使缓存不可用，任务库 library.db 仍可创建
     scenarios = [
-        ('disabled', False, blocked_disabled),
-        ('unavailable', True, blocked_enabled),
+        ('disabled', False, disabled_state),
+        ('unavailable', True, unavailable_state),
         ('enabled', True, tmp_path / 'fresh_state'),
     ]
     results = {}
@@ -428,10 +430,12 @@ def test_entry_bypasses_unavailable_cache_and_keeps_results(entry_sandbox, tmp_p
         assert not (lib / 'cache.db').exists()
         if name == 'disabled':
             assert not any('缓存数据库' in record.message for record in caplog.records)
-            assert blocked_disabled.read_text(encoding='utf-8') == 'x'
+            assert not (state_dir / 'cache.db').exists()
+            assert (state_dir / 'library.db').is_file()
         elif name == 'unavailable':
             assert any('缓存数据库不可用' in record.message for record in caplog.records)
-            assert blocked_enabled.read_text(encoding='utf-8') == 'x'
+            assert (state_dir / 'cache.db').is_dir()
+            assert (state_dir / 'library.db').is_file()
         else:
             assert (state_dir / 'cache.db').is_file()
             conn = sqlite3.connect(state_dir / 'cache.db')

@@ -29,7 +29,7 @@ _SUBTITLE_EXTS = ('.srt', '.ass', '.ssa', '.vtt', '.sup', '.sub', '.idx')
 
 
 def _subtitle_signature(path):
-    """同目录同名字幕侧车的摘要：字幕版与无字幕版不视为完全相同媒体包。"""
+    """同目录同名字幕侧车的摘要：类型/语言/内容均纳入，字幕版与无字幕版不视为相同包。"""
     directory = os.path.dirname(os.path.abspath(path))
     stem = os.path.splitext(os.path.basename(path))[0]
     entries = []
@@ -45,11 +45,16 @@ def _subtitle_signature(path):
                 or base.startswith(stem + '-')):
             continue
         full = os.path.join(directory, name)
+        suffix = name[len(stem):]
         try:
             st = os.stat(full)
-            entries.append(f'{name}:{st.st_size}')
+            if not os.path.isfile(full):
+                raise OSError('not a file')
+            digest = sha256_file(full)
+            entries.append(f'{suffix}:{ext.lower()}:{st.st_size}:{digest}')
         except OSError:
-            entries.append(f'{name}:missing')
+            # 字幕无法读取：标记为不确定（带路径），不判为完全重复
+            entries.append(f'{suffix}:{ext.lower()}:unreadable:{path_key(full)}')
     if not entries:
         return ''
     return hashlib.sha256('|'.join(entries).encode('utf-8')).hexdigest()[:16]

@@ -92,16 +92,39 @@ def _default_runner(cmd, timeout, cancel_token=None):
         raise ProbeUnavailableError(f'无法启动 FFprobe: {e}') from e
     timed_out = False
     cancelled = False
+    out, err = '', ''
     try:
-        while proc.poll() is None:
+        # 子进程运行期间持续排空 stdout/stderr（communicate 带超时重试），
+        # 避免大输出填满管道导致父子进程互相等待而被误判超时。
+        while True:
             if cancel_token is not None and cancel_token.is_cancelled():
                 cancelled = True
                 break
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 timed_out = True
                 break
-            time.sleep(0.02)
+            try:
+                out, err = proc.communicate(timeout=min(0.05, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
         if timed_out or cancelled:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                gathered = proc.communicate(timeout=2)
+                if isinstance(gathered, tuple) and len(gathered) == 2:
+                    out, err = gathered
+            except Exception:
+                pass
+            if cancelled:
+                raise ProbeCancelledError('FFprobe 探测已取消')
+            raise ProbeTimeoutError(f'FFprobe 探测超时（{timeout}s）')
+    finally:
+        if proc.poll() is None:
             try:
                 proc.kill()
             except OSError:
@@ -109,16 +132,6 @@ def _default_runner(cmd, timeout, cancel_token=None):
             try:
                 proc.communicate(timeout=2)
             except Exception:
-                pass
-            if cancelled:
-                raise ProbeCancelledError('FFprobe 探测已取消')
-            raise ProbeTimeoutError(f'FFprobe 探测超时（{timeout}s）')
-        out, err = proc.communicate()
-    finally:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
                 pass
     if proc.returncode != 0:
         raise ProbeError(f'FFprobe 执行失败（{proc.returncode}）: {(err or "").strip()[:200]}')

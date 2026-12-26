@@ -62,6 +62,58 @@ def _action_content_from_changes(changes):
     return content
 
 
+def _rename_identity_matches(row):
+    """发布后核对文件身份/大小/修改时间/可用摘要，区分同盘移动、硬链接与跨盘复制。"""
+    target = row.get('target_path')
+    if not target or not os.path.isfile(target):
+        return False
+    expected = row.get('expected') or {}
+    before = row.get('before') or {}
+    after = row.get('after') or {}
+    try:
+        fp = fingerprint_file(target)
+    except OSError:
+        return False
+    if not fp.get('exists'):
+        return False
+    size = expected.get('size')
+    if size is None and after.get('size') is not None:
+        size = after.get('size')
+    if size is not None and fp.get('size') != int(size):
+        return False
+    if after:
+        if after.get('file_key') and fp.get('file_key') != after.get('file_key'):
+            return False
+        if after.get('mtime_ns') is not None and fp.get('mtime_ns') != after.get('mtime_ns'):
+            return False
+        if after.get('sha256'):
+            return fp.get('sha256') == after.get('sha256')
+        if expected.get('sha256'):
+            return fp.get('sha256') == expected.get('sha256')
+        # 大文件无全量摘要：发布后记录的物理身份 + 大小 + 修改时间一致即可确认
+        return bool(after.get('file_key') and fp.get('file_key') == after.get('file_key'))
+    if before:
+        before_key = before.get('file_key')
+        current_key = fp.get('file_key')
+        if before_key and current_key:
+            if before_key == current_key:
+                # 同盘移动/硬链接：物理身份不变
+                return True
+            # 跨盘复制：身份改变，需大小、修改时间与可用摘要均一致
+            if expected.get('mtime_ns') is not None and fp.get('mtime_ns') != expected.get('mtime_ns'):
+                return False
+            if before.get('mtime_ns') is not None and fp.get('mtime_ns') != before.get('mtime_ns'):
+                return False
+            if before.get('sha256'):
+                return fp.get('sha256') == before.get('sha256')
+            return False
+        if before.get('sha256') and fp.get('sha256') is not None:
+            return fp.get('sha256') == before.get('sha256')
+    if expected.get('sha256'):
+        return fp.get('sha256') == expected.get('sha256')
+    return False
+
+
 def _classify_change(change):
     row = dict(change)
     ct = row.get('change_type')
@@ -69,6 +121,8 @@ def _classify_change(change):
     before = row.get('before') or {}
     status = row.get('status')
     matches_final = repair_mod._change_final_matches(row)
+    if matches_final and ct == 'rename_file':
+        matches_final = _rename_identity_matches(row)
     if status in ('published', 'committed'):
         return 'completed' if matches_final else 'uncertain'
     if status == 'intent':
