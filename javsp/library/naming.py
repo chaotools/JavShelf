@@ -522,12 +522,10 @@ def apply_jellyfin_layout(preview, *, confirm=False, force=False):
         applied = []
         exec_errors = []
         pending = []
-        failed_entry = None
         try:
             for entry in preflight:
                 src = entry['src']
                 dst = entry['dst']
-                failed_entry = entry
                 # 整批预检通过后仍需防外部替换：每次移动前重新核对源身份与目标空闲
                 if not os.path.isfile(src):
                     raise FileNotFoundError(f'源文件不存在: {src}')
@@ -541,27 +539,20 @@ def apply_jellyfin_layout(preview, *, confirm=False, force=False):
                     raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
                 os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
                 rename_path_no_overwrite(src, dst)
-                after_identity = fingerprint_file(dst)
-                if not fingerprints_equal(entry['identity'], after_identity):
-                    # 移动返回后目标立即被外部改动：发布身份仍以预览源身份为准，
-                    # 回滚时不会把外部替换物误移回原路径
-                    after_identity = entry['identity']
-                applied.append({**entry, 'after_identity': after_identity})
-            failed_entry = None
+                # 移动已发生，哪怕首次读取目标失败也必须纳入回滚。
+                applied.append(entry)
+                entry['observed'] = fingerprint_file(dst)
+                if not fingerprints_equal(entry['identity'], entry['observed']):
+                    raise RuntimeError(f'移动后目标缺失或身份不符: {dst}')
         except Exception as e:
-            entry = failed_entry or {'src': None, 'dst': None}
             exec_errors.append({'src': entry.get('src'), 'dst': entry.get('dst'),
+                                'expected': entry['identity'], 'observed': entry.get('observed'),
                                 'error': str(e)})
-            if failed_entry is not None:
-                try:
-                    failed_index = preflight.index(failed_entry)
-                except ValueError:
-                    failed_index = len(preflight)
-                for rest in preflight[failed_index:]:
-                    pending.append({
-                        'kind': rest.get('kind'), 'src': rest['src'], 'dst': rest['dst'],
-                        'label': rest.get('label'), 'reason': 'not_completed',
-                    })
+            for rest in preflight[len(applied):]:
+                pending.append({
+                    'kind': rest.get('kind'), 'src': rest['src'], 'dst': rest['dst'],
+                    'label': rest.get('label'), 'reason': 'not_completed',
+                })
             unrecovered = []
             restored = 0
             # 倒序回滚：只处理能证明由本批发布且原路径仍空闲的文件
@@ -584,10 +575,11 @@ def apply_jellyfin_layout(preview, *, confirm=False, force=False):
                     })
                     continue
                 if (not current_dst.get('exists')
-                        or not fingerprints_equal(applied_entry['after_identity'], current_dst)):
+                        or not fingerprints_equal(applied_entry['identity'], current_dst)):
                     unrecovered.append({
                         'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
                         'label': applied_entry.get('label'), 'reason': 'target_identity_mismatch',
+                        'expected': applied_entry['identity'], 'observed': current_dst,
                     })
                     continue
                 if os.path.exists(src):
@@ -598,6 +590,15 @@ def apply_jellyfin_layout(preview, *, confirm=False, force=False):
                     continue
                 try:
                     rename_path_no_overwrite(dst, src)
+                    # 仅证明此核验点的状态，无法排除外部程序随后写入。
+                    actual = fingerprint_file(src)
+                    if not fingerprints_equal(applied_entry['identity'], actual) or os.path.lexists(dst):
+                        unrecovered.append({
+                            'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
+                            'label': applied_entry.get('label'), 'reason': 'rollback_verification_failed',
+                            'expected': applied_entry['identity'], 'observed': actual,
+                        })
+                        continue
                 except Exception as re:
                     unrecovered.append({
                         'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
