@@ -41,3 +41,22 @@
   - 附录 B1 复现（`.audit/cplus-r02b/repro-b1-b2-after.log`）：未改动组仍为动作 `partial`、视频变更 `published`、成功事件 0；改写组转为动作 `needs_review`、视频变更保持 `intent`、成功事件 0，连续两次对账结果一致且文件保留。
 - 未测环境、风险与阻塞：无真实媒体库样本；大文件若外部改写同时伪造 mtime 仍无法在不读全量摘要的前提下识别（按任务书不强制全量哈希）。
 - 下一张可执行卡：R05b、V04（依赖 R02b/R05b）。
+
+## R05b 保护批量改名执行与回滚期间的文件
+
+- 状态：完成
+- 基线提交 / 当前变更集：`7ac6a7db` → 本卡提交 / `javsp/library/naming.py`、`unittest/offline/test_cplus_r05b_layout.py`、本文档
+- 此前行为与复现：`apply_jellyfin_layout` 整批预检后直接逐项移动，执行中不复核源身份；回滚只判断目标存在且源不存在，会把外部替换物移回源路径、忽略源路径被占用并虚报 `rolled_back`。附录 B2 五组场景基线复现与任务书证据一致（换源仍被改名、替换目标被移回、源被占用仍报还原 1）。
+- 本次变更及兼容取舍：
+  - 执行与写前复核置于同库提交锁（`scheduler.library_commit_lock`）内；预览动作传递源身份，预检与每次移动前都复核源身份及目标空闲，使用 `rename_path_no_overwrite` 不覆盖移动。
+  - 每次移动后立即核对目标身份（以预览源身份为准；移动返回后若已被外部改写，仍按源身份作为本批发布身份，避免把替换物误当本批产物）。
+  - 失败时倒序回滚，仅还原“目标身份与发布身份一致且原路径仍空闲”的文件；目标消失、身份不符、源路径被占用或回滚异常均记入 `unrecovered`（含原因与路径），不再移动外部文件。
+  - 返回字段：完全回滚保持 `status=failed`、`rolled_back=实际还原数`、`applied=[]`；存在未恢复项返回 `status=partial`，`applied` 列出仍保留的已发布动作、`unrecovered` 列出未恢复项、`pending` 列出未完成动作、`review_paths` 列出复核路径；正常应用返回语义不变。
+  - 明确限制：进程内提交锁只串行同库写入者，不承诺阻止外部程序竞争改写。
+- 平台 / Python / 依赖锁摘要：Windows x64；对照 3.12.16 锁环境；未改依赖锁。
+- 验收命令与退出码：
+  - `pytest -q unittest/offline/test_cplus_r05b_layout.py unittest/offline/test_c10_naming_profiles.py unittest/offline/test_phase_c_review.py unittest/offline/test_phase_c_review_fixes.py`：43 passed，退出码 0。
+  - 全量 3.12 回归：347 passed，退出码 0；日志 `.audit/cplus-r05b/full-312.log`。
+  - 附录 B2 复现（`.audit/cplus-r05b/repro-b1-b2-after.log`）：正常对照 applied 两件一致；换源 failed/rolled_back=1，新内容留在原路径；正常回滚 failed/rolled_back=1，外部目标保留；A 目标被替换 partial/rolled_back=0，new! 原地保留并记录 target_identity_mismatch；A 源被占用 partial/rolled_back=0，两文件均保留并记录 source_occupied。
+- 未测环境、风险与阻塞：无真实大目录/网络盘样本；跨卷移动仍按既有 `rename_path_no_overwrite` 限制拒绝，不做静默复制。
+- 下一张可执行卡：V04。

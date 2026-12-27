@@ -458,96 +458,191 @@ def apply_jellyfin_layout(preview, *, confirm=False, force=False):
             'reason': '存在命名冲突，需先处理共享 NFO、目标占用或路径长度问题',
         }
     # ---------- 写前整批复核（任何异常都不触碰文件） ----------
-    preflight = []
-    errors = []
-    seen_dsts = {}
-    for action in preview.get('actions') or []:
-        src = action.get('src')
-        dst = action.get('dst')
-        if not src or not dst or path_key(src) == path_key(dst):
-            continue
-        src_key = normalize_path(src)
-        dst_key = normalize_path(dst)
-        if not os.path.isfile(src_key):
-            errors.append({'src': src, 'dst': dst, 'error': '源文件不存在'})
-            continue
-        if dst_key in seen_dsts:
-            errors.append({'src': src, 'dst': dst,
-                           'error': f'目标路径与另一动作冲突: {seen_dsts[dst_key]}'})
-            continue
-        seen_dsts[dst_key] = src_key
-        recorded = action.get('identity')
-        if not isinstance(recorded, dict) or not recorded.get('exists'):
-            errors.append({'src': src, 'dst': dst,
-                           'error': '预览缺少源文件身份，拒绝移动（请重新预览）'})
-            continue
-        try:
-            current = fingerprint_file(src_key)
-        except OSError as e:
-            errors.append({'src': src, 'dst': dst, 'error': f'无法读取源文件身份: {e}'})
-            continue
-        if not current.get('exists') or not fingerprints_equal(recorded, current):
-            errors.append({'src': src, 'dst': dst,
-                           'error': '源文件在预览后已变化或被替换，要求重新预览'})
-            continue
-        if os.path.exists(dst_key):
-            errors.append({'src': src, 'dst': dst,
-                           'error': '目标文件已存在，拒绝覆盖'})
-            continue
-        preflight.append({'kind': action.get('kind'), 'src': src_key, 'dst': dst_key,
-                          'label': action.get('label')})
-    if errors:
-        return {
-            'ok': False, 'status': 'blocked', 'applied': [],
-            'errors': errors, 'conflicts': conflicts,
-            'reason': '写前整批复核失败，未移动任何文件',
-        }
-
-    # ---------- 统一执行；中途失败按逆序还原已移动文件 ----------
+    from javsp.core import scheduler as scheduler_mod
     from javsp.core.transaction import rename_path_no_overwrite
-    applied = []
-    exec_errors = []
-    try:
-        for entry in preflight:
-            src = entry['src']
-            dst = entry['dst']
-            if os.path.exists(dst):
-                raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
-            if not os.path.isfile(src):
-                raise FileNotFoundError(f'源文件不存在: {src}')
-            os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
-            rename_path_no_overwrite(src, dst)
-            applied.append(entry)
-    except Exception as e:
-        exec_errors.append({'src': locals().get('src'), 'dst': locals().get('dst'),
-                            'error': str(e)})
-        rollback_conflicts = []
-        for entry in reversed(applied):
+
+    lock_root = preview.get('root')
+    if not lock_root:
+        dsts = [normalize_path(a.get('dst')) for a in preview.get('actions') or [] if a.get('dst')]
+        if dsts:
             try:
-                if os.path.exists(entry['dst']) and not os.path.exists(entry['src']):
-                    rename_path_no_overwrite(entry['dst'], entry['src'])
-            except Exception as re:
-                rollback_conflicts.append({
-                    'src': entry['dst'], 'dst': entry['src'],
-                    'error': f'回滚失败，需人工核对: {re}',
-                })
-        executed = len(applied)
-        if rollback_conflicts:
+                lock_root = os.path.commonpath(dsts)
+            except ValueError:
+                lock_root = None
+    lock = scheduler_mod.library_commit_lock(lock_root) if lock_root else None
+    if lock is not None:
+        lock.acquire()
+    try:
+        preflight = []
+        errors = []
+        seen_dsts = {}
+        for action in preview.get('actions') or []:
+            src = action.get('src')
+            dst = action.get('dst')
+            if not src or not dst or path_key(src) == path_key(dst):
+                continue
+            src_key = normalize_path(src)
+            dst_key = normalize_path(dst)
+            if not os.path.isfile(src_key):
+                errors.append({'src': src, 'dst': dst, 'error': '源文件不存在'})
+                continue
+            if dst_key in seen_dsts:
+                errors.append({'src': src, 'dst': dst,
+                               'error': f'目标路径与另一动作冲突: {seen_dsts[dst_key]}'})
+                continue
+            seen_dsts[dst_key] = src_key
+            recorded = action.get('identity')
+            if not isinstance(recorded, dict) or not recorded.get('exists'):
+                errors.append({'src': src, 'dst': dst,
+                               'error': '预览缺少源文件身份，拒绝移动（请重新预览）'})
+                continue
+            try:
+                current = fingerprint_file(src_key)
+            except OSError as e:
+                errors.append({'src': src, 'dst': dst, 'error': f'无法读取源文件身份: {e}'})
+                continue
+            if not current.get('exists') or not fingerprints_equal(recorded, current):
+                errors.append({'src': src, 'dst': dst,
+                               'error': '源文件在预览后已变化或被替换，要求重新预览'})
+                continue
+            if os.path.exists(dst_key):
+                errors.append({'src': src, 'dst': dst,
+                               'error': '目标文件已存在，拒绝覆盖'})
+                continue
+            preflight.append({'kind': action.get('kind'), 'src': src_key, 'dst': dst_key,
+                              'label': action.get('label'), 'identity': recorded})
+        if errors:
             return {
-                'ok': False, 'status': 'partial', 'applied': [],
-                'errors': exec_errors + rollback_conflicts, 'conflicts': conflicts,
-                'rolled_back': max(0, executed - len(rollback_conflicts)),
+                'ok': False, 'status': 'blocked', 'applied': [],
+                'errors': errors, 'conflicts': conflicts,
+                'reason': '写前整批复核失败，未移动任何文件',
+            }
+
+        # ---------- 统一执行；每步复核身份与目标空闲，失败按逆序安全还原 ----------
+        applied = []
+        exec_errors = []
+        pending = []
+        failed_entry = None
+        try:
+            for entry in preflight:
+                src = entry['src']
+                dst = entry['dst']
+                failed_entry = entry
+                # 整批预检通过后仍需防外部替换：每次移动前重新核对源身份与目标空闲
+                if not os.path.isfile(src):
+                    raise FileNotFoundError(f'源文件不存在: {src}')
+                try:
+                    current = fingerprint_file(src)
+                except OSError as e:
+                    raise OSError(f'无法读取源文件身份: {src}: {e}') from e
+                if not current.get('exists') or not fingerprints_equal(entry['identity'], current):
+                    raise RuntimeError(f'源文件在执行期间已变化或被替换，停止后续移动: {src}')
+                if os.path.exists(dst):
+                    raise FileExistsError(f'目标文件已存在，拒绝覆盖: {dst}')
+                os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
+                rename_path_no_overwrite(src, dst)
+                after_identity = fingerprint_file(dst)
+                if not fingerprints_equal(entry['identity'], after_identity):
+                    # 移动返回后目标立即被外部改动：发布身份仍以预览源身份为准，
+                    # 回滚时不会把外部替换物误移回原路径
+                    after_identity = entry['identity']
+                applied.append({**entry, 'after_identity': after_identity})
+            failed_entry = None
+        except Exception as e:
+            entry = failed_entry or {'src': None, 'dst': None}
+            exec_errors.append({'src': entry.get('src'), 'dst': entry.get('dst'),
+                                'error': str(e)})
+            if failed_entry is not None:
+                try:
+                    failed_index = preflight.index(failed_entry)
+                except ValueError:
+                    failed_index = len(preflight)
+                for rest in preflight[failed_index:]:
+                    pending.append({
+                        'kind': rest.get('kind'), 'src': rest['src'], 'dst': rest['dst'],
+                        'label': rest.get('label'), 'reason': 'not_completed',
+                    })
+            unrecovered = []
+            restored = 0
+            # 倒序回滚：只处理能证明由本批发布且原路径仍空闲的文件
+            for applied_entry in reversed(applied):
+                dst = applied_entry['dst']
+                src = applied_entry['src']
+                if not os.path.exists(dst):
+                    unrecovered.append({
+                        'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
+                        'label': applied_entry.get('label'), 'reason': 'target_missing',
+                    })
+                    continue
+                try:
+                    current_dst = fingerprint_file(dst)
+                except OSError as re:
+                    unrecovered.append({
+                        'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
+                        'label': applied_entry.get('label'),
+                        'reason': f'target_unreadable: {re}',
+                    })
+                    continue
+                if (not current_dst.get('exists')
+                        or not fingerprints_equal(applied_entry['after_identity'], current_dst)):
+                    unrecovered.append({
+                        'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
+                        'label': applied_entry.get('label'), 'reason': 'target_identity_mismatch',
+                    })
+                    continue
+                if os.path.exists(src):
+                    unrecovered.append({
+                        'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
+                        'label': applied_entry.get('label'), 'reason': 'source_occupied',
+                    })
+                    continue
+                try:
+                    rename_path_no_overwrite(dst, src)
+                except Exception as re:
+                    unrecovered.append({
+                        'kind': applied_entry.get('kind'), 'src': src, 'dst': dst,
+                        'label': applied_entry.get('label'),
+                        'reason': f'rollback_failed: {re}',
+                    })
+                    continue
+                restored += 1
+            unrecovered_dsts = {u['dst'] for u in unrecovered}
+            remaining = [{
+                'kind': e.get('kind'), 'src': e['src'], 'dst': e['dst'],
+                'label': e.get('label'),
+            } for e in applied if e['dst'] in unrecovered_dsts]
+            if unrecovered:
+                review_paths = []
+                for item in unrecovered:
+                    for key in ('dst', 'src'):
+                        if item.get(key) and item[key] not in review_paths:
+                            review_paths.append(item[key])
+                for item in pending:
+                    for key in ('dst', 'src'):
+                        if item.get(key) and item[key] not in review_paths:
+                            review_paths.append(item[key])
+                return {
+                    'ok': False, 'status': 'partial', 'applied': remaining,
+                    'errors': exec_errors + [
+                        {'src': u['src'], 'dst': u['dst'], 'error': u['reason']}
+                        for u in unrecovered],
+                    'conflicts': conflicts, 'rolled_back': restored,
+                    'unrecovered': unrecovered, 'pending': pending,
+                    'review_paths': review_paths,
+                }
+            return {
+                'ok': False, 'status': 'failed', 'applied': [],
+                'errors': exec_errors, 'conflicts': conflicts,
+                'rolled_back': restored, 'unrecovered': [], 'pending': pending,
             }
         return {
-            'ok': False, 'status': 'failed', 'applied': [],
-            'errors': exec_errors, 'conflicts': conflicts,
-            'rolled_back': executed,
+            'ok': True,
+            'status': 'applied',
+            'applied': [{'kind': e['kind'], 'src': e['src'], 'dst': e['dst'],
+                         'label': e.get('label')} for e in applied],
+            'errors': [],
+            'conflicts': conflicts,
         }
-    return {
-        'ok': True,
-        'status': 'applied',
-        'applied': [{'kind': e['kind'], 'src': e['src'], 'dst': e['dst'],
-                     'label': e.get('label')} for e in applied],
-        'errors': [],
-        'conflicts': conflicts,
-    }
+    finally:
+        if lock is not None:
+            lock.release()
