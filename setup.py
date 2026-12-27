@@ -4,6 +4,7 @@ import sysconfig
 from glob import glob
 from typing import List, Tuple
 from cx_Freeze import setup, Executable
+from javshelf import __version__
 
 # C+：仅允许使用 CPython 3.14.11 常规 GIL 构建执行冻结打包
 if sys.version_info[:3] != (3, 14, 11) or sysconfig.get_config_var('Py_GIL_DISABLED'):
@@ -19,7 +20,8 @@ proj_root = os.path.abspath(os.path.dirname(__file__))
 include_files: List[Tuple[str, str]] = [
     (os.path.join(proj_root, 'config.yml'), 'config.yml'),
     (os.path.join(proj_root, 'data'), 'data'),
-    (os.path.join(proj_root, 'image'), 'image'),
+    *((os.path.join(proj_root, 'image', name), 'image/' + name)
+      for name in ('JavShelf.ico', 'sub_mark.png', 'unc_mark.png')),
 ]
 
 # 配置/数据/图标资源缺失时立即失败，避免构建出启动即缺资源的产物
@@ -88,20 +90,25 @@ build_exe = {
 
 javsp = Executable(
     './javsp/__main__.py',
-    target_name='JavSP',
+    target_name='JavShelf',
     base=base,
-    icon='./image/JavSP.ico',
+    icon='./image/JavShelf.ico',
 )
 
 javsp_gui = Executable(
     './javsp/gui.py',
-    target_name='JavSP-GUI',
+    target_name='JavShelf-GUI',
     base='gui',
-    icon='./image/JavSP.ico',
+    icon='./image/JavShelf.ico',
 )
 
+# 将 setuptools 临时元数据留在 build 内，避免覆盖 Poetry 安装的动态版本。
+os.makedirs('build', exist_ok=True)
 setup(
-    name='JavSP',
-    options={'build_exe': build_exe},
+    name='JavShelf',
+    version=__version__,
+    description='JavShelf 影片整理与媒体库维护',
+    author='chaotools',
+    options={'build_exe': build_exe, 'egg_info': {'egg_base': 'build'}},
     executables=[javsp, javsp_gui],
 )

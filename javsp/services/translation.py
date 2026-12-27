@@ -22,6 +22,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from javsp.lib import product_env
 from javsp.storage import cache as cache_mod
 
 logger = logging.getLogger('javsp.services.translation')
@@ -309,7 +310,7 @@ def get_glossary_revision() -> str:
                 return str(value)
     except Exception:
         pass
-    return os.environ.get('JAVSP_GLOSSARY_REVISION', '1')
+    return product_env('GLOSSARY_REVISION', '1')
 
 
 def get_model_version() -> str:
@@ -322,7 +323,7 @@ def get_model_version() -> str:
                 return str(value)
     except Exception:
         pass
-    return os.environ.get('JAVSP_TRANSLATION_MODEL_VERSION', '')
+    return product_env('TRANSLATION_MODEL_VERSION', '')
 
 
 def _engine_fingerprint(engine) -> dict:
@@ -454,7 +455,7 @@ def translate_cached(texts, engine, actress=None, prompt=None, *, field=None, co
     if force_translate is None:
         force_translate = current_force_translate()
         if force_translate is None:
-            force_translate = os.environ.get('JAVSP_FORCE_TRANSLATE', '').lower() in ('1', 'true', 'yes')
+            force_translate = product_env('FORCE_TRANSLATE', '').lower() in ('1', 'true', 'yes')
     manual_force = bool(force_refresh) or bool(force_translate)
     store = cache if cache is not None else cache_mod.current_cache()
     key = make_translation_cache_key(

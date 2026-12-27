@@ -29,6 +29,7 @@ from tqdm import tqdm
 pretty_errors.configure(display_link=True)
 
 
+from javshelf import __version__
 from javsp.print import TqdmOut
 from javsp.cropper import Cropper, get_cropper, report_crop_outcome
 
@@ -126,7 +127,7 @@ def log_crawler_stats():
 
 
 def setup_logging():
-    """配置日志：控制台输出INFO以上，JavSP.log记录DEBUG以上"""
+    """配置日志：控制台输出INFO以上，JavShelf.log记录DEBUG以上"""
     root_logger = logging.getLogger()
     if any(isinstance(h, logging.FileHandler) for h in root_logger.handlers):
         return
@@ -136,9 +137,9 @@ def setup_logging():
     console_handler.setFormatter(logging.Formatter('%(message)s'))
     root_logger.addHandler(console_handler)
     try:
-        file_handler = logging.FileHandler('JavSP.log', mode='a', encoding='utf-8')
+        file_handler = logging.FileHandler('JavShelf.log', mode='a', encoding='utf-8')
     except OSError:
-        logger.warning('无法创建日志文件 JavSP.log，仅输出到控制台')
+        logger.warning('无法创建日志文件 JavShelf.log，仅输出到控制台')
         return
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(logging.Formatter(
@@ -2506,7 +2507,7 @@ def entry():
         from javsp.library.maintenance import run_maintenance_cli
         sys.exit(run_maintenance_cli(cli_args, Cfg()))
 
-    version_info = 'JavSP ' + getattr(sys, 'javsp_version', '未知版本/从代码运行')
+    version_info = 'JavShelf ' + __version__
     logger.debug(version_info.center(60, '='))
     root = get_scan_dir(Cfg().scanner.input_directory)
     error_exit(root, '未选择要扫描的文件夹')
@@ -2520,7 +2521,7 @@ def entry():
         sys.exit(0 if failed == 0 else 1)
     # 导入抓取器，必须在chdir之前
     import_crawlers()
-    # 事件文件路径按启动目录解析（与 JavSP.log 一致），必须在 chdir(root) 之前创建
+    # 事件文件路径按启动目录解析（与 JavShelf.log 一致），必须在 chdir(root) 之前创建
     session = event_mod.new_event_log()
     previous_log = event_mod.activate_log(session)
     cache_db = None

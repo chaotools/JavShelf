@@ -1,6 +1,6 @@
-"""JavSP 最小可用版图形界面
+"""JavShelf 最小可用版图形界面
 
-界面只负责收集参数、启动/停止命令行版 JavSP.exe、读取 JavSP.log 展示进度与失败列表，
+界面只负责收集参数、启动/停止命令行版 JavShelf.exe、读取 JavShelf.log 展示进度与失败列表，
 核心刮削逻辑仍由 javsp.__main__ 完成。
 """
 import os
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox, QSpinBox,
@@ -27,6 +27,8 @@ from PySide6.QtWidgets import (
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+from javshelf import __version__
+from javsp.lib import product_env
 from javsp.services import translation as translation_service_mod
 
 
@@ -52,7 +54,7 @@ def _load_translation_runtime_config(app_dir) -> dict:
 def _app_dir() -> Path:
     if getattr(sys, 'frozen', False):
         return Path(sys.executable).resolve().parent
-    env = os.environ.get('JAVSP_GUI_APP_DIR')
+    env = product_env('GUI_APP_DIR')
     if env:
         return Path(env).resolve()
     return Path(__file__).resolve().parent.parent
@@ -84,12 +86,13 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('JavSP 刮削工具')
-        self.resize(820, 620)
+        self.setWindowTitle('JavShelf 刮削工具')
+        self.resize(860, 680)
 
         self.app_dir = _app_dir()
+        self.setWindowIcon(QIcon(str(self.app_dir / 'image' / 'JavShelf.ico')))
         self.local_ai = _local_ai_dir()
-        self.log_path = self.app_dir / 'JavSP.log'
+        self.log_path = self.app_dir / 'JavShelf.log'
         self.failure_file = self.app_dir / '失败列表.json'
 
         self.proc = None
@@ -140,6 +143,23 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
         root.setSpacing(10)
+
+        header = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(self.windowIcon().pixmap(36, 36))
+        header.addWidget(logo)
+        title = QLabel('JavShelf')
+        title.setStyleSheet('font-size: 22px; font-weight: 700;')
+        header.addWidget(title)
+        header.addSpacing(8)
+        header.addWidget(QLabel('影片整理与媒体库维护'))
+        header.addStretch()
+        header.addWidget(QLabel(f'v{__version__}'))
+        header.addSpacing(6)
+        releases = QLabel('<a href="https://github.com/chaotools/JavShelf/releases">查看发布版本</a>')
+        releases.setOpenExternalLinks(True)
+        header.addWidget(releases)
+        root.addLayout(header)
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
@@ -303,11 +323,15 @@ class MainWindow(QMainWindow):
         root.addWidget(log_group, 1)
 
     def _init_defaults(self):
-        default_dir = Path(r'E:\01_FC2')
-        if default_dir.is_dir():
-            self.folder_edit.setText(str(default_dir))
         try:
             base_cfg = yaml.safe_load((self.app_dir / 'config.yml').read_text(encoding='utf-8')) or {}
+            folder = (base_cfg.get('scanner') or {}).get('input_directory')
+            if folder:
+                self.folder_edit.setText(str(folder))
+            workers = (base_cfg.get('other') or {}).get('workers')
+            if isinstance(workers, int) and workers > 0:
+                self.workers_spin.setMaximum(max(8, workers))
+                self.workers_spin.setValue(workers)
             enabled = bool(base_cfg.get('summarizer', {}).get('extra_fanarts', {}).get('enabled', False))
             self.fanart_check.setChecked(enabled)
             strategy = (base_cfg.get('crawler') or {}).get('strategy', 'full')
@@ -490,6 +514,7 @@ class MainWindow(QMainWindow):
         sources = [
             FileSource(file=str(base)),
             EnvSource(prefix='JAVSP_', allow_all=True),
+            EnvSource(prefix='JAVSHELF_', allow_all=True),
             CLArgSource(prefix='o'),
         ]
         with Cfg.change_config_sources(sources):
@@ -767,7 +792,7 @@ class MainWindow(QMainWindow):
             cfg['translator']['fields'] = {'title': True, 'plot': True, 'actress': True}
         else:
             cfg['translator']['engine'] = None
-        fd, tmp_name = tempfile.mkstemp(prefix='javsp_gui_config_', suffix='.yml')
+        fd, tmp_name = tempfile.mkstemp(prefix='javshelf_gui_config_', suffix='.yml')
         os.close(fd)
         out = Path(tmp_name)
         out.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding='utf-8')
@@ -775,7 +800,7 @@ class MainWindow(QMainWindow):
 
     def _javsp_command(self):
         if getattr(sys, 'frozen', False):
-            exe = self.app_dir / 'JavSP.exe'
+            exe = self.app_dir / 'JavShelf.exe'
             if not exe.exists():
                 raise FileNotFoundError(f'找不到 {exe}')
             return [str(exe)]
@@ -784,7 +809,7 @@ class MainWindow(QMainWindow):
     def _launch_job(self):
         try:
             cmd = self._javsp_command() + ['-c', str(self.cfg_path)]
-            fd, stderr_name = tempfile.mkstemp(prefix='javsp_gui_stderr_', suffix='.log')
+            fd, stderr_name = tempfile.mkstemp(prefix='javshelf_gui_stderr_', suffix='.log')
             os.close(fd)
             self.stderr_path = stderr_name
             self.stderr_file = open(stderr_name, 'ab')
@@ -793,13 +818,13 @@ class MainWindow(QMainWindow):
                 stdout=self.stderr_file, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
         except Exception as e:
-            QMessageBox.critical(self, '错误', f'启动 JavSP 失败：{e}')
+            QMessageBox.critical(self, '错误', f'启动 JavShelf 失败：{e}')
             self._cleanup_after_job()
             self._reset_idle()
             return
         self.state = 'running'
         self.status_label.setText('正在整理…')
-        self._append_log('JavSP 已启动 (PID %s)' % self.proc.pid)
+        self._append_log('JavShelf 已启动 (PID %s)' % self.proc.pid)
         self.timer.start()
 
     def _spawn_server_process(self):
@@ -1186,7 +1211,7 @@ class MainWindow(QMainWindow):
         if not text:
             return
         tail = '\n'.join(text.splitlines()[-20:])
-        self._append_log('JavSP 退出码 %s，错误输出：\n%s' % (code, self._redact(tail)))
+        self._append_log('JavShelf 退出码 %s，错误输出：\n%s' % (code, self._redact(tail)))
         if not self.summary and not self.failed:
             self.status_label.setText(f'运行结束（退出码 {code}），请查看日志')
 
@@ -1266,6 +1291,8 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName('JavShelf')
+    app.setApplicationVersion(__version__)
     app.setStyle('Fusion')
     win = MainWindow()
     win.show()

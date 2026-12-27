@@ -6,7 +6,7 @@
   消费端可用 `(run_id, seq)` 去重。所有写入经由单个 EventLog（线程安全），
   `run`/`scan`/`job`/`crawl`/`summary`/`translate`/`download`/`process`/`commit` 阶段。
 - 事件只包含标识、阶段、状态、耗时、计数与异常类型名，不包含密钥、URL、文件路径或正文。
-- 事件文件默认写到启动目录的 `JavSP.events.jsonl`，可用环境变量 `JAVSP_EVENTS_FILE` 覆盖；
+- 事件文件默认写到启动目录的 `JavShelf.events.jsonl`，可用环境变量 `JAVSHELF_EVENTS_FILE` 覆盖；
   事件文件打开或写入失败时停用文件输出，不影响正常整理流程与结果。
 """
 from __future__ import annotations
@@ -21,8 +21,10 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from javsp.lib import product_env
+
 EVENT_VERSION = 1
-EVENT_FILENAME = 'JavSP.events.jsonl'
+EVENT_FILENAME = 'JavShelf.events.jsonl'
 EVENT_STAGES = ('run', 'scan', 'job', 'crawl', 'summary', 'translate', 'download', 'process',
                 'commit', 'pipeline')
 TERMINAL_STATUSES = ('succeeded', 'partial', 'failed', 'cancelled')
@@ -125,7 +127,7 @@ def movie_event_fields(movie) -> dict:
 
 
 def default_event_path() -> Path:
-    override = os.environ.get('JAVSP_EVENTS_FILE')
+    override = product_env('EVENTS_FILE')
     if override:
         return Path(override)
     return Path.cwd() / EVENT_FILENAME
@@ -267,7 +269,7 @@ class EventLog:
 
 
 def new_event_log(run_id: str | None = None) -> EventLog:
-    """创建默认事件日志（写入启动目录的 JavSP.events.jsonl 或 JAVSP_EVENTS_FILE）。"""
+    """创建默认事件日志（写入启动目录的 JavShelf.events.jsonl 或 JAVSHELF_EVENTS_FILE）。"""
     return EventLog(run_id=run_id, path=default_event_path())
 
 

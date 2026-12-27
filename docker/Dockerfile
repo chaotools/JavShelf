@@ -31,5 +31,5 @@ WORKDIR /app
 
 COPY --from=builder /app/ /app/
 
-ENTRYPOINT ["/app/.venv/bin/javsp"]
+ENTRYPOINT ["/app/.venv/bin/javshelf"]
 CMD ["-i", "/video"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""JavSP 离线基准工具（A01 基线）。
+"""JavShelf 离线基准工具（A01 基线）。
 
 只在临时目录中使用合成视频、模拟站点和本地生成的 JPEG 运行，不读取用户媒体目录，
 也不访问网络。导入本模块不会执行任何基准任务。
@@ -44,7 +44,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 # javsp 模块在函数内延迟导入：javsp.config 在导入时会解析 sys.argv，
-# 顶层导入会让本工具的 --help 被 JavSP 的参数解析器抢先处理。
+# 顶层导入会让本工具的 --help 被 JavShelf 的参数解析器抢先处理。
 BENCH_VERSION = 1
 MOCK_SITE = 'javbus'
 SCENARIO_NAMES = ('small_batch', 'fault_injection', 'strategy_compare', 'cache_rounds',
@@ -1119,7 +1119,7 @@ def render_summary(records):
     drill_records = [r for r in records if r.get('scenario') == 'library_drill']
     c_quality_records = [r for r in records if r.get('scenario') == 'c_stage_quality']
     lines = [
-        '# JavSP 离线基准汇总',
+        '# JavShelf 离线基准汇总',
         '',
         f'记录数: {len(normal_records)}（bench v{BENCH_VERSION}，模拟站点与下载，零网络延迟）',
         '',
@@ -1281,7 +1281,7 @@ def run_benchmark(scenarios=None, repeat=1, warmup=0, out_dir=None, workers=None
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         prog='bench',
-        description='JavSP 离线基准工具（只在临时目录中使用模拟数据运行，不读取用户媒体目录）')
+        description='JavShelf 离线基准工具（只在临时目录中使用模拟数据运行，不读取用户媒体目录）')
     parser.add_argument('--scenario', action='append', choices=SCENARIO_NAMES,
                         help='要运行的场景，可重复指定；默认运行全部')
     parser.add_argument('--workers', default='',

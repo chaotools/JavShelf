@@ -6,10 +6,10 @@ name: "Unit Test: web-based functions (CPython 3.14.11)"
 on:
   push:
     branches:
-    - master
+    - main
   pull_request:
     branches:
-    - master
+    - main
   schedule:
   # Web crawlers might be outdated because of website updating, so run periodically to follow the changes
   - cron: '9 9 * * 3,6,0'
@@ -112,8 +112,8 @@ jobs:
       uses: actions/upload-artifact@v4
       if: ${{ always() }}
       with:
-        name: JavSP-web-funcs.log
+        name: JavShelf-web-funcs.log
         path: |
-          JavSP.log
+          JavShelf.log
           web-results.xml
         if-no-files-found: ignore

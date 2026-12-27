@@ -212,7 +212,8 @@ other:
 
 ################################
 storage:
-  # 状态与缓存数据库所在目录（null 表示使用系统用户数据目录：Windows 为 %LOCALAPPDATA%/JavSP）
+  # 状态与缓存数据库所在目录（null 表示使用系统用户数据目录：Windows 为 %LOCALAPPDATA%/JavShelf）
+  # 默认目录尚不存在时会复制旧 JavSP 数据。指定目录时不自动导入。
   state_dir: null
   # 是否启用本地缓存（A 阶段默认关闭）
   cache_enabled: false

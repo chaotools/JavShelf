@@ -50,7 +50,7 @@ def test_cli_help_is_own_help():
         env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
     assert proc.returncode == 0, proc.stderr
     assert '--scenario' in proc.stdout
-    assert 'JavSP 离线基准工具' in proc.stdout
+    assert 'JavShelf 离线基准工具' in proc.stdout
 
 
 def test_benchmark_rerun_is_reproducible(tmp_path):

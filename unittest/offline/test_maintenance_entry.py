@@ -72,7 +72,7 @@ def test_cli_maintenance_actions_and_undo_end_to_end(tmp_path):
 
     # 旧命令/帮助仍可用
     help_proc = _run_javsp(['-h'])
-    assert help_proc.returncode == 0 and 'usage: JavSP' in help_proc.stdout
+    assert help_proc.returncode == 0 and 'usage: JavShelf' in help_proc.stdout
 
     # 体检（只读）
     health_proc = _run_javsp(['-c', str(cfg_path), '--action', 'health', '--json'])

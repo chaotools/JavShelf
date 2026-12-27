@@ -15,6 +15,7 @@ import subprocess
 import threading
 import time
 
+from javsp.lib import product_env
 from javsp.core.transaction import CancelToken, TaskCancelled
 from javsp.library.fileid import file_identity, normalize_path
 
@@ -22,7 +23,6 @@ logger = logging.getLogger('javsp.services.probe')
 
 PROBE_VERSION = '1'
 DEFAULT_TIMEOUT = 30.0
-FFPROBE_ENV = 'JAVSP_FFPROBE'
 
 
 class ProbeError(RuntimeError):
@@ -44,7 +44,7 @@ class ProbeCancelledError(ProbeError):
 def find_ffprobe(binary=None):
     if binary:
         return str(binary)
-    env_value = os.environ.get(FFPROBE_ENV)
+    env_value = product_env('FFPROBE')
     if env_value:
         return env_value
     return shutil.which('ffprobe')

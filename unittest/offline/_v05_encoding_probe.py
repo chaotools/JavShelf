@@ -221,7 +221,7 @@ def main_probe(workdir: Path, out_path: Path):
         logging.getLogger('main').warning('中文警告：路径 媒体 库')
         for handler in list(root_logger.handlers):
             handler.flush()
-        log_bytes = (log_dir / 'JavSP.log').read_bytes()
+        log_bytes = (log_dir / 'JavShelf.log').read_bytes()
         log_text = log_bytes.decode('utf-8')
     finally:
         for handler in list(root_logger.handlers):

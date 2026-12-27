@@ -68,12 +68,12 @@ def test_storage_config_defaults_and_state_dir_resolution(tmp_path, monkeypatch)
 
     monkeypatch.setattr(storage_db.sys, 'platform', 'win32')
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'LocalAppData'))
-    assert storage_db.default_state_dir() == tmp_path / 'LocalAppData' / 'JavSP'
+    assert storage_db.default_state_dir() == tmp_path / 'LocalAppData' / 'JavShelf'
 
     monkeypatch.setattr(storage_db.sys, 'platform', 'linux')
     monkeypatch.setattr(storage_db, 'CONTAINER_STATE_DIR', str(tmp_path / 'no_container_state'))
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'xdg'))
-    assert storage_db.default_state_dir() == tmp_path / 'xdg' / 'JavSP'
+    assert storage_db.default_state_dir() == tmp_path / 'xdg' / 'JavShelf'
 
     container = tmp_path / 'container_state'
     container.mkdir()

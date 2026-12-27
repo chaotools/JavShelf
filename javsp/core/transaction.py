@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from javsp.lib import product_env
 from javsp.library.fileid import (
     fingerprint_file,
     normalize_path,
@@ -31,7 +32,6 @@ from javsp.storage.db import DatabaseError
 
 logger = logging.getLogger('javsp.core.transaction')
 
-FAILPOINT_ENV = 'JAVSP_MAINTENANCE_FAILPOINT'
 DEFAULT_RETENTION_DAYS = 14
 
 
@@ -230,7 +230,7 @@ class CommitJournal:
         candidates = [name]
         if index is not None:
             candidates.append(f'{name}:{index}')
-        env_value = os.environ.get(FAILPOINT_ENV, '').strip()
+        env_value = product_env('MAINTENANCE_FAILPOINT', '').strip()
         if env_value and (env_value == name or env_value in candidates):
             raise SimulatedInterruption(env_value, context)
         if self._failpoint is not None:

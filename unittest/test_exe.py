@@ -39,10 +39,10 @@ def _resolve_exe_dir(env=None):
             pytest.fail(message)
         pytest.skip(message)
     exe_dir = Path(raw).expanduser().resolve()
-    exe = exe_dir / 'JavSP.exe'
-    gui = exe_dir / 'JavSP-GUI.exe'
+    exe = exe_dir / 'JavShelf.exe'
+    gui = exe_dir / 'JavShelf-GUI.exe'
     if not exe.is_file() or not gui.is_file():
-        pytest.fail(f'打包产物缺失或目录错误: {exe_dir}（需要 JavSP.exe 与 JavSP-GUI.exe）')
+        pytest.fail(f'打包产物缺失或目录错误: {exe_dir}（需要 JavShelf.exe 与 JavShelf-GUI.exe）')
     return exe_dir
 
 
@@ -147,11 +147,11 @@ def _clean_env(sandbox: Path, extra=None):
 def _run_exe(exe_dir: Path, args, cwd: Path, env, timeout=120):
     cwd.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        [str(exe_dir / 'JavSP.exe'), *args], cwd=str(cwd), env=env,
+        [str(exe_dir / 'JavShelf.exe'), *args], cwd=str(cwd), env=env,
         capture_output=True, timeout=timeout)
     stdout = proc.stdout.decode('utf-8', errors='replace')
     stderr = proc.stderr.decode('utf-8', errors='replace')
-    log_path = cwd / 'JavSP.log'
+    log_path = cwd / 'JavShelf.log'
     log_text = log_path.read_text(encoding='utf-8', errors='replace') if log_path.is_file() else ''
     return SimpleNamespace(returncode=proc.returncode, stdout=stdout, stderr=stderr,
                            log=log_text, output=stdout + '\n' + stderr + '\n' + log_text)
@@ -210,7 +210,15 @@ def test_javsp_exe_help(exe_dir):
     result = _run_exe(exe_dir, ['-h'], Path(os.environ.get('TEMP', '.')) / 'javsp_help_cwd', env,
                       timeout=60)
     assert result.returncode == 0, result.output[-1500:]
-    assert 'usage: JavSP' in result.output and '汇总多站点数据' in result.output
+    assert 'usage: JavShelf' in result.output and '汇总多站点数据' in result.output
+
+
+def test_javshelf_product(exe_dir, tmp_path):
+    result = _run_exe(exe_dir, ['--version'], tmp_path, _clean_env(tmp_path / 'env'))
+    assert result.returncode == 0
+    assert 'JavShelf ' in result.output
+    assert (exe_dir / 'image' / 'JavShelf.ico').is_file()
+    assert not (exe_dir / 'JavSP.exe').exists()
 
 
 def test_missing_artifact_policy(tmp_path):
@@ -478,7 +486,7 @@ def test_frozen_gui_offscreen_alive_and_clean_exit(tmp_path, exe_dir):
     before = _javsp_pids()
     env = _clean_env(tmp_path / 'gui 环境')
     proc = subprocess.Popen(
-        [str(exe_dir / 'JavSP-GUI.exe')], cwd=str(cwd), env=env,
+        [str(exe_dir / 'JavShelf-GUI.exe')], cwd=str(cwd), env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         time.sleep(2.5)

@@ -1,49 +1,24 @@
-![JavSP](./image/JavSP.svg)
+<img src="./image/JavShelf.svg" width="80" alt="JavShelf">
 
 # JavShelf
 
-JavShelf 基于 [JavSP](https://github.com/Yuukiy/JavSP) 开发，仅为 Windows x64 提供打包版本。可执行文件沿用 JavSP.exe 和 JavSP-GUI.exe。下文其他平台说明仅供查阅上游历史。
+JavShelf 是基于 [JavSP](https://github.com/Yuukiy/JavSP) 开发的影片整理和媒体库维护工具。它可以识别番号和分片，汇总多个站点的元数据，生成 NFO、封面和海报，并为 Emby、Jellyfin 和 Kodi 整理本地文件。
 
-**汇总多站点数据的AV元数据刮削器**
+[发布版本](https://github.com/chaotools/JavShelf/releases) · [Windows x64 构建](https://github.com/chaotools/JavShelf/actions/workflows/cx_freeze.yml) · [问题反馈](https://github.com/chaotools/JavShelf/issues) · [恢复指南](./docs/recovery.md)
 
-提取影片文件名中的番号信息，自动抓取并汇总多个站点数据的 AV 元数据，按照指定的规则分类整理影片文件，并创建供 Emby、Jellyfin、Kodi 等软件使用的元数据文件
+## Windows x64 快速开始
 
-**WebUI**: UI界面不是[此项目的目标](https://github.com/Yuukiy/JavSP/issues/148)。
+1. 解压完整构建包到新文件夹，保留 `lib`、`data`、`image` 与 `config.yml`。
+2. 启动 `JavShelf-GUI.exe`。首次使用建议在样本库上运行“体检”和“预览维护”，确认范围后再处理媒体文件。没有本地模型时，请取消“启用中文翻译”。
+3. 命令行可运行 `JavShelf.exe -h`，或通过 `JavShelf.exe -c "D:\配置\config.yml" --action history --json` 查询指定配置下的任务历史。日志写到启动目录的 `JavShelf.log` 和 `JavShelf.events.jsonl`。
 
-**i18n**: This project currently supports only Chinese. However, if you're willing, you can [vote here](https://github.com/Yuukiy/JavSP/discussions/157) for the language you'd like to see added
+## 从 JavSP 迁移
 
-![License](https://img.shields.io/github/license/Yuukiy/JavSP)
-[![LICENSE](https://img.shields.io/badge/license-Anti%20996-blue.svg)](https://github.com/996icu/996.ICU/blob/master/LICENSE)
-![Python 3.14.11](https://img.shields.io/badge/python-3.14.11-green.svg)
-[![Crawlers test](https://img.shields.io/github/actions/workflow/status/Yuukiy/JavSP/test-web-funcs.yml?label=crawlers%20test)](https://github.com/Yuukiy/JavSP/actions/workflows/test-web-funcs.yml)
-[![Latest release](https://img.shields.io/github/v/release/Yuukiy/JavSP)](https://github.com/Yuukiy/JavSP/releases/latest)
-[![996.icu](https://img.shields.io/badge/link-996.icu-red.svg)](https://996.icu)
-## 功能特点
-
-下面这些是一些已实现或待实现的功能，在逐渐实现和完善，如果想到新的功能点也会加进来。
-
-- [x] 自动识别影片番号
-- [x] 支持处理影片分片
-- [x] 汇总多个站点的数据生成NFO数据文件
-- [x] 每天自动对站点抓取器进行测试
-- [x] 多线程并行抓取
-- [x] 下载高清封面
-- [x] 基于AI人体分析裁剪素人等非常规封面的海报
-- [x] 自动检查和更新新版本
-- [x] 翻译标题和剧情简介
-- [ ] 匹配本地字幕
-- [ ] 使用小缩略图创建文件夹封面
-- [ ] 保持不同站点间 genre 分类的统一
-- [ ] 不同的运行模式（抓取数据+整理，仅抓取数据）
-- [ ] 可选：所有站点均抓取失败时由人工介入
-
-## 迁移
-
-功能修改日志：[ChangeLog](./CHANGELOG.md)
-
-如果你之前使用的是config.ini，请重新配置JavSP，或者通过[这个脚本](./tools/config_migration.py)来将其迁移到最新的config.yml。
-
-## [安装并运行JavSP](https://github.com/Yuukiy/JavSP/wiki/%E5%AE%89%E8%A3%85%E5%B9%B6%E8%BF%90%E8%A1%8CJavSP)
+- 先关闭旧程序，备份原来的配置和状态目录。请勿让两个版本同时整理同一个媒体库。
+- 旧 `config.yml` 可以直接使用。GUI 读取程序旁的同名文件，命令行也可以用 `-c` 指定。更早的 INI 配置可参考[迁移工具](./tools/config_migration.py)。本地翻译的 `local_ai` 放在程序目录或其上一级。
+- 当 `storage.state_dir` 留空且默认的 `%LOCALAPPDATA%\JavShelf` 不存在时，首次访问存储会从同级 `JavSP` 复制任务库、缓存、备份、暂存文件及缓存图片。原目录保留，后续不再同步。已有目标目录不会被覆盖或合并。显式配置的目录继续直接使用。
+- 命令行入口为 `javshelf` 或 `python -m javshelf`，可用 `--version` 查看版本，保留 `javsp` 和 `python -m javsp`。旧的 `JAVSP_*` 运行时变量继续有效，新前缀 `JAVSHELF_*` 优先。旧脚本如直接调用 EXE，请改用新文件名。
+- 更多细节见[迁移与回切说明](./docs/recovery.md)。早期版本说明和开发记录保留原有名称。
 
 ## 开发环境（CPython 3.14.11）
 
@@ -53,7 +28,7 @@ JavShelf 基于 [JavSP](https://github.com/Yuukiy/JavSP) 开发，仅为 Windows
 
 ```bash
 poetry install --only main
-poetry run python -m javsp -h
+poetry run javshelf -h
 poetry install --with dev,gui
 poetry run python tools/check_runtime.py
 ```
@@ -72,24 +47,14 @@ JAVSP_EXE_DIR=dist JAVSP_REQUIRE_EXE=1 poetry run pytest -q unittest/test_exe.py
 ```
 
 - 人脸裁剪扩展 `slimeface` 为可选 `face` 组（`poetry install --with face`），不进入最小/开发/GUI 安装集；当前 3.14.11 无兼容轮子，启用时输出提示并回退默认裁剪（见 `docs/development-log-c-plus.md` V04）。
-- 容器镜像两阶段均基于 `python:3.14.11-slim`，仅安装 main 依赖，入口 `/app/.venv/bin/javsp`，媒体目录为 `/video`；状态目录通过挂载（如 `-v javsp-state:/root/.local/share/JavSP`）持久化。
-
-## 使用
-
-软件开箱即用。如果想让软件更符合你的使用需求，也许你需要更改配置文件:
-
-> 以任意文本编辑器打开 ```config.yml```，根据各个配置项的说明选择你需要的配置即可。
-
-此外软件也支持从命令行指定运行参数（命令行参数的优先级高于配置文件）。运行 ```JavSP -h``` 查看支持的参数列表
-
-更详细的使用说明请前往 [JavSP Wiki](https://github.com/Yuukiy/JavSP/wiki) 查看
+- 容器镜像两阶段均基于 `python:3.14.11-slim`，仅安装 main 依赖，入口 `/app/.venv/bin/javshelf`，媒体目录为 `/video`；状态目录通过挂载（如 `-v javshelf-state:/state`）持久化。
 
 ## 加速与缓存（阶段 A）
 
 默认行为保持兼容：`crawler.strategy: full`（精细模式），`storage.cache_enabled: false`（缓存关闭）。可按需在 `config.yml` 或 GUI 中开启：
 
 - `crawler.strategy`：`full` 精细（全部可用站点）/ `balanced` 均衡（少量主站点，按缺少的简介、演员、封面、评分补抓）/ `fast` 极速（只取必要字段，可能缺少评分等可选字段）；非普通编号默认精细。
-- `storage.cache_enabled`：启用本地 SQLite 缓存（站点结果、图片、译文）。`state_dir` 留空使用系统用户数据目录（Windows 为 `%LOCALAPPDATA%/JavSP`），`cache_max_mib` 为容量上限，`cache_refresh: true` 强制刷新缓存；GUI 提供“抓取策略”“启用本地缓存”“强制刷新缓存”控件。
+- `storage.cache_enabled`：启用本地 SQLite 缓存（站点结果、图片、译文）。`state_dir` 留空使用系统用户数据目录（Windows 为 `%LOCALAPPDATA%/JavShelf`），`cache_max_mib` 为容量上限，`cache_refresh: true` 强制刷新缓存；GUI 提供“抓取策略”“启用本地缓存”“强制刷新缓存”控件。
 - `translation_runtime`：`max_inflight`（本地模型并发上限）、`idle_minutes`（空闲释放分钟）、`glossary_revision`（词典版本）、`model_version`（模型权重大版本）。
 - 站点汇总（耗时、字段贡献、补抓、缓存命中）会写入运行日志；`python tools/bench.py --scenario strategy_compare --scenario cache_rounds` 可离线复现对照，详见 [阶段 A 发布说明](./docs/releases/phase-a.md)。
 
@@ -99,36 +64,18 @@ JAVSP_EXE_DIR=dist JAVSP_REQUIRE_EXE=1 poetry run pytest -q unittest/test_exe.py
 
 阶段 B 提供只读体检、预览计划、按需增量修复、任务历史、断点续作与有限撤销；不传 `--action` 时旧 CLI/GUI 整理流程保持不变。详细说明见 [恢复与迁移说明](./docs/recovery.md) 与 [阶段 B 发布说明](./docs/releases/phase-b.md)。
 
-- 只读体检（不联网，媒体目录只读也可用）：`python -m javsp -c config.yml --action health --json`
-- 预览计划（不写媒体目录）：`python -m javsp -c config.yml --action plan --only fanart,thumbs,rename --json`（`--only` 还支持 `fields:title,plot`、`retranslate:title`、`poster`、`nfo`、`rename` 等）
-- 应用计划（执行前重新校验，手改 NFO/替换源视频会拒绝旧计划）：`python -m javsp -c config.yml --action apply --plan-id <ID> --json`
-- 查看历史：`python -m javsp -c config.yml --action history --json`
-- 断点续作：`python -m javsp -c config.yml --action resume --plan-id <ID> --json`
-- 撤销预览/安全撤销：`python -m javsp -c config.yml --action undo-plan --plan-id <ID> --dry-run --json`，确认后去掉 `--dry-run`
+- 只读体检（不联网，媒体目录只读也可用）：`python -m javshelf -c config.yml --action health --json`
+- 预览计划（不写媒体目录）：`python -m javshelf -c config.yml --action plan --only fanart,thumbs,rename --json`（`--only` 还支持 `fields:title,plot`、`retranslate:title`、`poster`、`nfo`、`rename` 等）
+- 应用计划（执行前重新校验，手改 NFO/替换源视频会拒绝旧计划）：`python -m javshelf -c config.yml --action apply --plan-id <ID> --json`
+- 查看历史：`python -m javshelf -c config.yml --action history --json`
+- 断点续作：`python -m javshelf -c config.yml --action resume --plan-id <ID> --json`
+- 撤销预览/安全撤销：`python -m javshelf -c config.yml --action undo-plan --plan-id <ID> --dry-run --json`，确认后去掉 `--dry-run`
 - GUI 新增“体检/预览维护/应用计划/取消预览/历史/恢复/撤销预览/确认撤销”按钮；原“仅补缺失剧照”“仅更新演员头像链接”已映射到同一维护动作。
 - 配置新增 `maintenance.backup_retention_days`（备份保留天数，默认 14，过期后明确不可撤销）与 `maintenance.min_free_mib`（写入前最小可用空间，默认 256 MiB）。
 
-如果使用的时候遇到问题也欢迎给我反馈😊
+## 反馈与贡献
 
-## 问题反馈
-
-如果使用中遇到了 Bug，请[前往 Issue 区反馈](https://github.com/Yuukiy/JavSP/issues)（提问前请先搜索是否已有类似问题）
-
-
-## 参与贡献
-
-此项目不需要捐赠。如果你想要帮助改进这个项目，欢迎通过以下方式参与进来（并不仅局限于代码）：
-
-- 帮助撰写和改进Wiki
-
-- 帮助完善单元测试数据（不必非要写代码，例如如果你发现有某系列的番号识别不准确，总结一下提issue也是很好的）
-
-- 帮助翻译 genre
-
-- Bugfix / 新功能？欢迎发 Pull Request
-
-- 要不考虑点个 Star ?（我会很开心的）
-
+请在 [JavShelf Issues](https://github.com/chaotools/JavShelf/issues) 反馈问题。提交日志前请删除密钥、个人路径等敏感信息。代码贡献请向 `main` 提交 Pull Request。
 
 ## 许可
 
@@ -142,10 +89,6 @@ JAVSP_EXE_DIR=dist JAVSP_REQUIRE_EXE=1 poetry run pytest -q unittest/test_exe.py
 
 - 禁止将本软件用于商业用途
 
-
----
-
-![Star History Chart](https://api.star-history.com/svg?repos=Yuukiy/JavSP&type=Date)
 
 ## 阶段 C：质量与执行引擎（C01–C11）
 

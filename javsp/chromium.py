@@ -119,7 +119,7 @@ def get_cookies(cookies_file, decrypter, host_pattern='javdb%.com'):
     """从cookies_file文件中查找指定站点的所有Cookies"""
     # 复制Cookies文件到临时目录，避免直接操作原始的Cookies文件
     temp_dir = os.getenv('TMPDIR', os.getenv('TEMP', os.getenv('TMP', '.')))
-    fd, temp_cookie = tempfile.mkstemp(prefix='JavSP_Cookies_', dir=temp_dir)
+    fd, temp_cookie = tempfile.mkstemp(prefix='JavShelf_Cookies_', dir=temp_dir)
     os.close(fd)
     conn = None
     try:

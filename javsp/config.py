@@ -7,6 +7,7 @@ from pydantic_extra_types.pendulum_dt import Duration
 from pydantic_core import Url
 from pathlib import Path
 
+from javshelf import __version__
 from javsp.lib import resource_path
 
 class Storage(BaseConfig):
@@ -248,7 +249,8 @@ class Other(BaseConfig):
     max_site_concurrency: NonNegativeInt = 0
 
 def _build_cli_parser():
-    parser = ArgumentParser(prog='JavSP', description='汇总多站点数据的AV元数据刮削器', formatter_class=RawTextHelpFormatter)
+    parser = ArgumentParser(prog='JavShelf', description='汇总多站点数据的AV元数据刮削器', formatter_class=RawTextHelpFormatter)
+    parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     parser.add_argument('-c', '--config', help='使用指定的配置文件')
     parser.add_argument('--action', choices=['health', 'plan', 'apply', 'history', 'resume', 'undo-plan'],
                         help='维护动作：体检/生成预览计划/应用计划/查看历史/断点续作/撤销计划')
@@ -280,6 +282,7 @@ def get_config_source():
         args.config = resource_path('config.yml')
     sources.append(FileSource(file=args.config))
     sources.append(EnvSource(prefix='JAVSP_', allow_all=True))
+    sources.append(EnvSource(prefix='JAVSHELF_', allow_all=True))
     sources.append(CLArgSource(prefix='o'))
     return sources
 

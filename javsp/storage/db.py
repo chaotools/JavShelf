@@ -1,8 +1,8 @@
 """本机 SQLite 数据库与迁移机制（A03）。
 
 - 缓存库（cache.db）与持久任务库（library.db）分库保存在可写状态目录。
-- 默认状态目录：Windows 为 `%LOCALAPPDATA%/JavSP`，Linux 为用户数据目录
-  （`$XDG_DATA_HOME/JavSP` 或 `~/.local/share/JavSP`），容器（存在 `/state` 目录）为 `/state`；
+- 默认状态目录：Windows 为 `%LOCALAPPDATA%/JavShelf`，Linux 为用户数据目录
+  （`$XDG_DATA_HOME/JavShelf` 或 `~/.local/share/JavShelf`），容器（存在 `/state` 目录）为 `/state`；
   可通过 `storage.state_dir` 显式指定。
 - 每个库用 `PRAGMA user_version` 跟踪结构版本，版本过新时拒绝写入。
 - 升级前用 SQLite 备份接口生成一致快照并校验；迁移在事务内执行，失败时回滚并恢复快照。
@@ -90,11 +90,12 @@ def _exclusive_prepare_lock(path: Path):
         except OSError:
             pass
 
+from javsp.storage.legacy import import_legacy_state
 from javsp.storage.migrations import migrations_for
 
 logger = logging.getLogger('javsp.storage.db')
 
-APP_DIR_NAME = 'JavSP'
+APP_DIR_NAME = 'JavShelf'
 CONTAINER_STATE_DIR = '/state'
 DATABASE_FILES = {
     'cache': 'cache.db',
@@ -157,7 +158,20 @@ def resolve_state_dir(storage_config=None) -> Path:
     configured = getattr(storage_config, 'state_dir', None)
     if configured:
         return Path(os.path.abspath(os.path.expanduser(str(configured))))
-    return Path(os.path.abspath(str(default_state_dir())))
+    target = Path(os.path.abspath(str(default_state_dir())))
+    if target.name != APP_DIR_NAME or os.path.lexists(target):
+        return target
+    legacy = target.with_name('JavSP')
+    if legacy.is_dir():
+        lock = target.with_name('.JavShelf-import')
+        with _thread_prepare_lock(lock), _exclusive_prepare_lock(lock):
+            if not os.path.lexists(target):
+                try:
+                    if import_legacy_state(legacy, target, DATABASE_FILES):
+                        logger.info('已从 JavSP 复制状态到 %s，旧目录保持不变', target)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    raise MigrationError(f'无法导入 JavSP 数据，已停止。请关闭旧程序并检查状态目录: {exc}') from exc
+    return target
 
 
 def database_path(kind: str, state_dir=None) -> Path:
@@ -165,7 +179,7 @@ def database_path(kind: str, state_dir=None) -> Path:
     filename = DATABASE_FILES.get(kind)
     if filename is None:
         raise ValueError(f'未知数据库类型: {kind}')
-    base = Path(state_dir) if state_dir is not None else default_state_dir()
+    base = Path(state_dir) if state_dir is not None else resolve_state_dir()
     return base / filename
 
 

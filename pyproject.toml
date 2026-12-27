@@ -1,7 +1,9 @@
 [tool.poetry]
-name = "javsp"
+name = "javshelf"
+packages = [{ include = "javshelf" }, { include = "javsp" }]
+repository = "https://github.com/chaotools/JavShelf"
 version = "0.0.0"
-description = "汇总多站点数据的AV元数据刮削器"
+description = "JavShelf 影片元数据刮削与媒体库管理工具"
 authors = ["Yuukiy <76897913+Yuukiy@users.noreply.github.com>"]
 license = "GPL-3.0-only"
 readme = "README.md"
@@ -34,6 +36,7 @@ pyyaml = "^6.0.5"
 # slimeface 仅作可选人脸裁剪扩展，不进入最小运行集（V04）
 
 [tool.poetry.scripts]
+javshelf = "javshelf.__main__:entry"
 javsp = "javsp.__main__:entry"
 
 [[tool.poetry.source]]

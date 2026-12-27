@@ -35,7 +35,7 @@ def select_folder(default_dir=''):
         exit(1)
     window = Tk()
     window.withdraw()
-    window.iconbitmap(resource_path('image/JavSP.ico'))
+    window.iconbitmap(resource_path('image/JavShelf.ico'))
     path = filedialog.askdirectory(initialdir=default_dir)
     if path != '':
         return os.path.normpath(path)
@@ -81,7 +81,7 @@ def shutdown(timeout=120):
     """关闭计算机"""
     try:
         for i in reversed(range(timeout)):
-            print(CLEAR_LINE + f"JavSP整理完成，将在 {i} 秒后关机。按'Ctrl+C'取消", end='')
+            print(CLEAR_LINE + f"JavShelf整理完成，将在 {i} 秒后关机。按'Ctrl+C'取消", end='')
             time.sleep(1)
         logger.info('整理完成，自动关机')
         #TODO: 当前仅支持Windows平台

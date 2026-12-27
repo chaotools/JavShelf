@@ -363,7 +363,7 @@ def test_default_run_writes_jsonl_and_honors_env_override(sandbox, tmp_path, mon
     completed = main.RunNormalMode(movies)
     assert len(completed) == 1
     assert events_file.is_file()
-    assert not (tmp_path / 'JavSP.events.jsonl').exists()
+    assert not (tmp_path / 'JavShelf.events.jsonl').exists()
     records = _read_events(events_file)
     assert records[0]['event'] == 'run_started'
     assert records[-1]['event'] == 'run_finished'
@@ -452,9 +452,9 @@ def test_entry_writes_events_next_to_launch_dir_and_keeps_exit_code(sandbox, tmp
     with pytest.raises(SystemExit) as result:
         main.entry()
     assert result.value.code == 0
-    events_file = tmp_path / 'JavSP.events.jsonl'
+    events_file = tmp_path / 'JavShelf.events.jsonl'
     assert events_file.is_file()
-    assert not (lib / 'JavSP.events.jsonl').exists()
+    assert not (lib / 'JavShelf.events.jsonl').exists()
     records = _read_events(events_file)
     assert len({record['run_id'] for record in records}) == 1
     assert records[0]['event'] == 'run_started'

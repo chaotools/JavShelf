@@ -75,7 +75,7 @@ def test_legacy_yaml_and_env_overrides_and_cli_help(tmp_path):
         capture_output=True, text=True, encoding='utf-8', timeout=120,
         env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
     assert help_proc.returncode == 0
-    assert 'usage: JavSP' in help_proc.stdout
+    assert 'usage: JavShelf' in help_proc.stdout
 
 
 @pytest.fixture

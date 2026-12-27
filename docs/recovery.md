@@ -1,5 +1,16 @@
 # 样本库迁移、备份、恢复与回切说明（阶段 B）
 
+## JavShelf 首次启动和回切
+
+先退出 JavSP，备份配置和整个状态目录。将原 `config.yml` 复制到新程序旁，检查其中的路径。程序不会自动覆盖配置。旧的日志、事件文件和失败列表留在原处。
+
+默认目录下首次访问存储时，如果尚无 `JavShelf` 目录，程序会检查同级的 `JavSP`。导入包括 `library.db`、`cache.db` 及相应 SQLite 日志、`backups/`、`staging/`、`images/`。程序校验临时副本并更新撤销记录中的内部路径，最后整体改名。导入期间请勿运行旧程序。旧库损坏、版本过新、目录含链接或复制期间数据库发生变化时，程序会停止导入。保留原件，排查原因后再试。
+
+- **自定义目录**。指定 `storage.state_dir` 或挂载容器 `/state` 时直接使用原路径，不自动复制。若要隔离两个版本，请使用独立目录，并保留引用旧备份的原路径。
+- **已有目标目录**。即使为空也不合并。需要重新导入时先停掉两版程序，把现有 JavShelf 状态目录完整备份并移到旁边，确认没有新任务需要保留后再启动。
+- **核验和回切**。先运行 `JavShelf.exe --action history --json`，核对任务，再预览撤销。回切前完成下方的停写和未决动作检查。默认导入是单次快照，新版产生的历史不会回写 JavSP，回切不会自动还原媒体文件。
+
+
 本说明对应阶段 B（B01–B08）：媒体索引、只读体检、预览计划、提交意图、增量修复、断点续作与安全撤销。所有演练均在临时目录/脱敏副本内进行，不读取真实媒体目录、不访问网络。
 
 ## 1. 数据与目录约定
@@ -12,7 +23,7 @@
 | `<状态目录>/staging/<plan_id>/<action_id>/` | 发布前暂存并校验的文件 | 可清理；未决事务期间保留 |
 | `docs/releases/phase-b.md` | B 阶段发布与演练报告 | 文档 |
 
-状态目录由 `storage.state_dir` 指定；留空时使用平台默认目录（Windows 为 `%LOCALAPPDATA%/JavSP`，Linux 为 `$XDG_DATA_HOME/JavSP` 或 `~/.local/share/JavSP`，容器为 `/state`）。多个客户端/机器不要直接共享可写 SQLite。
+状态目录由 `storage.state_dir` 指定；留空时使用平台默认目录（Windows 为 `%LOCALAPPDATA%/JavShelf`，Linux 为 `$XDG_DATA_HOME/JavShelf` 或 `~/.local/share/JavShelf`，容器为 `/state`）。多个客户端/机器不要直接共享可写 SQLite。
 
 ## 2. 备份与保留期限
 
@@ -97,7 +108,7 @@
 
 C+ 在保留阶段 B/C 全部数据保护语义的基础上，明确以下停写、核对、备份、隔离还原、媒体比对与单写者恢复顺序。详细验收与阻塞见 [阶段 C+ 发布说明](./releases/phase-c-plus.md)。
 
-1. **停写**：停止所有 JavSP CLI/GUI、维护计划、自动化任务与外部整理脚本，不再执行 `--action apply/resume/undo-plan` 或普通整理。
+1. **停写**：停止所有 JavShelf 和 JavSP CLI/GUI、维护计划、自动化任务与外部整理脚本，不再执行 `--action apply/resume/undo-plan` 或普通整理。
 2. **核对未决动作**：运行 `python -m javsp -c config.yml --action history --json`，检查 `needs_review`、`recovery_required`、`intent`/`published` 文件变更与复核路径；保留 `backups/`、`staging/` 与当前文件现场，不删除、不覆盖外部替换物。
 3. **备份**：保存当前 `library.db`（连同 `-wal/-shm`）、`cache.db`、`backups/`、`staging/`、`config.yml` 的一致副本，记录当前提交、锁文件摘要与候选产物校验值。
 4. **隔离还原（区分两种回切）**：

@@ -28,22 +28,22 @@ jobs:
         platforms: linux/amd64
         push: false
         load: true
-        tags: javsp-ci:verify
+        tags: javshelf-ci:verify
 
     - name: Verify interpreter and production dependency set inside container
       run: |
-        docker run --rm --network none --entrypoint /app/.venv/bin/python javsp-ci:verify -c "import sys,sysconfig,sqlite3,importlib.util as u; print(sys.version); print(sys.executable, sqlite3.sqlite_version); assert sys.version_info[:3] == (3, 14, 11) and not sysconfig.get_config_var('Py_GIL_DISABLED'); assert not any(u.find_spec(m) for m in ('PySide6','pytest','slimeface','cx_Freeze')); import javsp.config, javsp.cropper, javsp.library.naming; print('production imports ok')"
-        docker run --rm --network none --entrypoint /app/.venv/bin/javsp javsp-ci:verify -h
+        docker run --rm --network none --entrypoint /app/.venv/bin/python javshelf-ci:verify -c "import sys,sysconfig,sqlite3,importlib.util as u; print(sys.version); print(sys.executable, sqlite3.sqlite_version); assert sys.version_info[:3] == (3, 14, 11) and not sysconfig.get_config_var('Py_GIL_DISABLED'); assert not any(u.find_spec(m) for m in ('PySide6','pytest','slimeface','cx_Freeze')); import javsp.config, javsp.cropper, javsp.library.naming; print('production imports ok')"
+        docker run --rm --network none --entrypoint /app/.venv/bin/javshelf javshelf-ci:verify -h
 
     - name: Verify no-network mounted task and persistent state
       run: |
         set -euo pipefail
-        tmp="$RUNNER_TEMP/javsp-docker"
+        tmp="$RUNNER_TEMP/javshelf-docker"
         rm -rf "$tmp"
         mkdir -p "$tmp/library/输入 目录/ABC-123" "$tmp/mirror" "$tmp/state"
         printf 'docker-video' > "$tmp/library/输入 目录/ABC-123/FC2-1879420.mp4"
         docker run --rm -i --network none --entrypoint /app/.venv/bin/python \
-          -v "$tmp:/work" javsp-ci:verify - <<'PY'
+          -v "$tmp:/work" javshelf-ci:verify - <<'PY'
         import pathlib, yaml
         from PIL import Image
         base = pathlib.Path('/work')
@@ -84,7 +84,7 @@ jobs:
             -v "$tmp/mirror:/mirror:ro" \
             -v "$tmp/state:/state" \
             -v "$tmp/config.yml:/config.yml:ro" \
-            javsp-ci:verify -c /config.yml
+            javshelf-ci:verify -c /config.yml
         }
         run_library > "$tmp/run.log" 2>&1
         test -s "$tmp/run.log"
@@ -97,4 +97,4 @@ jobs:
         test "$rc" -eq 1
         grep -Fq '未找到影片文件' "$tmp/rescan.log"
         docker run --rm --network none --entrypoint /app/.venv/bin/python \
-          -v "$tmp/state:/state:ro" javsp-ci:verify -c "import sqlite3, shutil; shutil.copytree('/state', '/tmp/check-state'); c=sqlite3.connect('/tmp/check-state/library.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert c.execute('PRAGMA user_version').fetchone()[0]==4; assert c.execute('SELECT COUNT(*) FROM actions WHERE status=?', ('committed',)).fetchone()[0]==1; print('state db ok')"
+          -v "$tmp/state:/state:ro" javshelf-ci:verify -c "import sqlite3, shutil; shutil.copytree('/state', '/tmp/check-state'); c=sqlite3.connect('/tmp/check-state/library.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert c.execute('PRAGMA user_version').fetchone()[0]==4; assert c.execute('SELECT COUNT(*) FROM actions WHERE status=?', ('committed',)).fetchone()[0]==1; print('state db ok')"

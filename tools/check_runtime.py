@@ -88,7 +88,7 @@ def evaluate_runtime(*, version_info=None, implementation=None, gil_disabled=Non
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='检查 JavSP C+ 解释器是否为 CPython 3.14.11 常规 GIL 构建')
+    parser = argparse.ArgumentParser(description='检查 JavShelf C+ 解释器是否为 CPython 3.14.11 常规 GIL 构建')
     parser.add_argument('--json', dest='json_output', action='store_true')
     args = parser.parse_args(argv)
     result = evaluate_runtime()

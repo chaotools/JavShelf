@@ -42,7 +42,7 @@ body:
     id: log
     attributes:
       label: 日志
-      description: 请将软件所在目录下的日志文件`JavSP.log`上传到这里
+      description: 请将软件所在目录下的日志文件`JavShelf.log`上传到这里
       placeholder: 激活此输入框后，你可以直接将文件拖动到此输入框或者点击下面的“Attach files by dragging & dropping, selecting or pasting them”上传文件
   - type: textarea
     id: screenshot
@@ -54,9 +54,9 @@ body:
     id: promise
     attributes:
       label: 提交须知
-      description: 提交问题前，请确认你使用的是[最新版本](https://github.com/Yuukiy/JavSP/releases/latest)并且已经阅读过[Wiki帮助文档](https://github.com/Yuukiy/JavSP/wiki)
+      description: 提交问题前，请确认你使用的是[最新版本](https://github.com/chaotools/JavShelf/releases/latest)并且已经阅读过[使用说明](https://github.com/chaotools/JavShelf#readme)
       options:
-        - label: 我确认使用的是最新版本并且阅读过Wiki帮助文档
+        - label: 我确认使用的是最新版本并且阅读过使用说明
           required: true
         - label: 我确认已经搜索过Issue区，没有与我遇到的情况相同的Issue。
           required: true

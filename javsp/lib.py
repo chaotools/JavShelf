@@ -8,7 +8,14 @@ from pathlib import Path
 __all__ = ['re_escape', 'resource_path', 'strftime_to_minutes', 'detect_special_attr']
 
 
+def product_env(name, default=None):
+    """优先使用 JavShelf 变量，未设置时兼容旧的 JAVSP_*。"""
+    return os.environ.get('JAVSHELF_' + name, os.environ.get('JAVSP_' + name, default))
+
+
 _special_chars_map = {i: '\\' + chr(i) for i in b'()[]{}?*+|^$\\.'}
+
+
 def re_escape(s: str) -> str:
     """用来对字符串进行转义，以将转义后的字符串用于构造正则表达式"""
     pattern = s.translate(_special_chars_map)
