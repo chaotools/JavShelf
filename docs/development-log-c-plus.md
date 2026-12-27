@@ -136,3 +136,22 @@
 - 文件与数据库核对：锁文件未被安装改写；未修改任何数据库或媒体；未使用旧临时实验环境借包。
 - 未测环境、风险与阻塞：Linux/macOS 安装与打包在 V08/V09 记录；真实 CI 缓存与 Docker 构建待 V08。
 - 下一张可执行卡：V05、V06。
+
+## V05 保持分片识别和中文路径行为
+
+- 状态：完成
+- 基线提交 / 当前变更集：`aea4cb0` → 本卡提交 / `javsp/file.py`、`unittest/offline/test_cplus_v05_slice_encoding.py`、`unittest/offline/_v05_encoding_probe.py`、本文档
+- 此前行为与复现：`_normalize_slice_files` 使用 `os.path.commonprefix(basenames)` 计算同目录文件名公共前缀（已知弃用/需替换调用）；既有 `test_file.py` 覆盖分片但未覆盖倒序、字母、重复、缺片、中文空格、无公共前缀等完整矩阵，也未在默认编码与 UTF-8 两种启动模式下对照中文输出。
+- 本次变更及兼容取舍：
+  - `javsp/file.py` 新增 `_common_char_prefix(names)` 做字符串字符级公共前缀，等价替换 `os.path.commonprefix(basenames)`；保留同目录检查、正则分片提取、排序与连续性规则；**未**替换为按路径组件的 `commonpath`，不扩大既有分片支持范围。
+  - 新增分片矩阵测试：CD1/CD2、倒序、数字 1/2/3 与 01/02、字母 a/b/c、重复片、缺片、同号不同目录、不同版本、中文与空格、单文件、无公共前缀；并 monkeypatch `os.path.commonprefix` 抛错验证不再调用。
+  - 新增编码探针 `_v05_encoding_probe.py`：在 Windows 默认编码（cp936，utf8_mode=0）与 `PYTHONUTF8=1` 两种启动方式下检查旧 YAML、分片扫描/跳过项/失败项、默认与 Jellyfin 命名、字幕名、中文 NFO 关键字段、UTF-8 日志、GUI 日志读取，以及连续两次普通整理不产生重复移动。
+- 平台 / Python / 依赖锁摘要：Windows x64；3.14.11 正式锁环境 + 3.12.16 对照锁环境；未改依赖。
+- 验收命令与退出码：
+  - `pytest -q unittest/offline/test_cplus_v05_slice_encoding.py -W default`：4 passed，退出码 0（`.audit/cplus-v05/pytest-v05-warnings.log`）。
+  - `pytest -q unittest/test_file.py -W default`（在 C: 工作目录运行以避免 D: 磁盘不足，测试临时文件仍由测试自身清理）：19 passed，退出码 0（`.audit/cplus-v05/pytest-test_file-warnings.log`）。
+  - 四组探针矩阵（3.12/3.14 × 默认/UTF-8）：全部退出码 0；规范化工作目录与日志时间戳后，除模式元数据外所有段落完全一致（`.audit/cplus-v05/comparison.txt`、`result-*.json`、`probe-*.log`）。
+- 分片样本表（结果均与 3.12 基线一致）：CD1/CD2→顺序 1,2；倒序→1,2；数字 2,1,3→1,2,3；字母 c,a,b→a,b,c；01/02→01,02；中文空格→顺序 1,2；单文件→原样；重复片/缺片/跨目录/不同版本/无公共前缀→None（不误分组）。
+- 弃用来源：项目代码仅 `javsp/file.py:43` 一处 `os.path.commonprefix`，已等价替换；3.14 正式环境下 V05 与 `test_file.py` 在 `-W default` 下 0 警告；3.12 对照警告来自 tqdm/pydantic 上游库，未做全局屏蔽。
+- 未测环境、风险与阻塞：真实外部程序（FFprobe 等）输出编码按实际系统处理，未在本机做真实媒体探测（见 V09）；编码切换未改变任何文件字节或产生重复移动。
+- 下一张可执行卡：V06。

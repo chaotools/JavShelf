@@ -32,6 +32,22 @@ def _detect_ids(filepath: str):
         return '', ''
 
 
+def _common_char_prefix(names):
+    """返回字符串列表的字符级公共前缀。
+
+    仅用于同目录文件名的字符比较，等价替换已弃用的 ``os.path.commonprefix``；
+    不做路径组件归一化（区别于 ``os.path.commonpath``）。
+    """
+    names = list(names)
+    if not names:
+        return ''
+    shortest = min(names, key=len)
+    for index, char in enumerate(shortest):
+        if any(name[index] != char for name in names):
+            return shortest[:index]
+    return shortest
+
+
 def _normalize_slice_files(files):
     """校验并返回按分片顺序排列的文件列表；不符合分片规则时返回 None"""
     if len(files) == 1:
@@ -40,7 +56,7 @@ def _normalize_slice_files(files):
     if len(dirs) > 1:
         return None
     basenames = [os.path.basename(i) for i in files]
-    prefix = os.path.commonprefix(basenames)
+    prefix = _common_char_prefix(basenames)
     try:
         pattern_expr = re_escape(prefix) + r'\s*([a-z\d])\s*'
         pattern = re.compile(pattern_expr, flags=re.I)
