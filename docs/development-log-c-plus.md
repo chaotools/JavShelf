@@ -225,3 +225,35 @@
   - 远端 GitHub Actions 未触发（未经授权不推送/不触发发布；用户后续授权仅本地 `git push`，不触发 workflow 运行）；三个工作流在真实 runner 上的执行结果待 CI 首次运行记录。
   - `docker-build.yml` 推送任务仍保留原 push 条件；本次未执行任何远端构建或推送。
 - 下一张可执行卡：V09。
+
+## V09 复核历史数据、平台与恢复边界
+
+- 状态：完成复核并形成差异/阻塞记录（真实桌面完整交互、Docker 镜像、真实 NAS 实机、真实站点/翻译模型/人脸引擎按范围保留为阻塞或限制，不混作通过）
+- 基线提交 / 当前变更集：`5f90018` → 本卡提交 / `unittest/offline/test_cplus_v09_review.py`、本文档（证据位于 `.audit/cplus-v09/`）
+- 复核方法与结果：
+  1. **附录 A 基准对照（3.12.16 受审锁环境 vs 3.14.11 正式锁环境，同一合成样本与模拟站点）**：
+     - `library_drill` 8 步、`c_stage_quality` 5 项：两版本均通过；规范化记录差异 0（仅 `report_file` 输出路径不同，已忽略）。
+     - `small_batch`（workers 1/3/8，各 3 轮）+ `fault_injection`（3 轮）：15 条记录规范化差异 **0**；1/3/8 工作者均 24/24、文件清单摘要均为 `c27900f24834…`；硬链接清单 `619622fb0f4b…`；故障注入每轮 8 部中 4 部按预期失败（`cover_download_failed:1`、`crawler_no_result:2`、`summary_failed:1`），清单 `943ea1eb5b4d…`，两版本完全一致。
+     - `strategy_compare` + `cache_rounds`：18 条记录规范化差异 **0**；策略站点请求数 32/16/8、下载 8；缓存禁用/冷/热站点请求 8/8/0、下载 8/8/0；字段摘要 `aba2247501f8…`（fast 为 `7157b90d63f6…`）与清单摘要（full `78e55cfcbb86…`、balanced `08fdc7ae0397…`、fast `b92e618fb7c8…`、缓存轮 `dbe4c090c973…`）与 3.12 基线一致；仅耗时指标不同。
+     - 证据：`.audit/cplus-v09/comparison.txt`、`bench-*312/314/`、`bench-*.log`。
+  2. **v3 历史库升级与 v4 数据核对**（`test_cplus_v09_review.py::test_v3_database_with_chinese_locked_fields_and_pending_action_upgrades`）：构造含中文作品/标题、手工锁定 `field_state(locked=1)`、预览计划、未决 `actions(status=intent)`、`file_changes(intent)`、事件记录的 v3 `library.db`；升级后 `user_version=4`、`integrity_check=ok`、`foreign_key_check` 为空、生成并校验 `backups/library-v3-*.db`（version=3 且 integrity ok）；中文内容、锁定值、未决动作/文件变更/计划/事件全部保留；v4 新表可写入演员/别名/credits，外键与级联删除正常。
+  3. **临时挂载失联与恢复演练**（`test_cplus_v09_review.py::test_mount_loss_preserves_index_and_recovery_does_not_duplicate`）：中文路径库索引 1 条；根路径移走模拟失联时 `available=False`，原有 works/items/parts 各 1 条全部保留、无删除/新增、integrity ok；恢复路径后再次同步仍为同一 `item_id`，无重复条目，完整性/外键检查通过。
+  4. **R01–R12 与补充中断场景**：3.14 正式环境离线套件全部通过（见下）；R02b/R05b 新增恢复与布局场景、V05 编码探针（3.12/3.14 × 默认/UTF-8 四组结果除模式外一致）均复跑通过。
+  5. **真实 FFprobe**（本机 ffprobe 8.1.1 可用，合成 64×48 h264 MP4，中文文件名）：`probe_part` 真实返回 `available=True`、`h264 64x48 duration=1.0`，文件读写前后 SHA-256 不变（只读）；按 part_id 命中缓存（`cached=True`，1 条流记录），`force=True` 重探成功；真实超时（`timeout=1e-6`）抛出 `ProbeTimeoutError`；预取消令牌触发 `TaskCancelled`（`_default_runner` 运行中取消路径由既有 `test_c09_media_probe.py` 覆盖为 `ProbeCancelledError`）；不存在 ffprobe 路径降级为 `available=False/degraded=True/ffprobe_missing`。证据 `.audit/cplus-v09/ffprobe-real.log`。
+  6. **跨版本回切演练**（`.audit/cplus-v09/rollback_drill.py`、`rollback-drill.log`）：3.14 候选写入含中文、锁定字段、动作、credits 的 v4 库并复制副本，3.12.16 同业务代码打开副本成功（version=4、integrity ok、FK 空、中文/锁定/动作/credits 完整）；独立目录 v3 快照由 B 版（`02b1d8b` 代码，3.12.16）打开成功（version=3、integrity ok、中文标题保留）；B 版直接打开 v4 副本被 `SchemaTooNewError` 拒绝且副本字节与版本/完整性未变；当前 3.12 代码打开 v3 副本正常升级 v4。禁止原地降 schema。
+  7. **全量测试证据**：3.14.11 正式锁环境离线套件除 `test_file.py`（单独运行 **19 passed**，因本机沙箱对大批量临时文件删除的安全策略在合并运行时拦截 teardown，非项目失败）外 **355 passed**；合计 **374 passed**（原 334 + 新增 C+ 40），无跳过、无失败、0 warnings。日志 `.audit/cplus-v09/full-314-no-file.log`、`.audit/cplus-v09/full-314-no-file.xml`、`.audit/cplus-v05/pytest-test_file-warnings.log`。
+- 平台矩阵与结论：
+
+| 平台/环境 | 结果 | 证据/说明 |
+| --- | --- | --- |
+| Windows x64 源码 CLI | 通过 | 3.12/3.14 全量测试、V05 四组编码探针、V06/V07 冻结 CLI 业务 |
+| Windows x64 冻结 EXE | 通过（离屏/本地镜像范围） | V07 9 passed；中文空格安装路径、独立工作目录、显式配置、五轮业务/故障/缺模块反例 |
+| Windows 桌面 GUI | 部分：离屏启动/本地任务/清理通过；**真实桌面鼠标键盘完整交互未实测** | `test_cplus_v07_gui.py`、冻结 GUI 离屏存活；真实交互无交互式桌面会话，保留待人工验收 |
+| SQLite 数据/迁移/恢复 | 通过 | v3→v4 升级、备份校验、中文/锁定/未决动作保留、R01–R12、回切演练 |
+| FFprobe 真实媒体流 | 通过（合成 MP4） | 真实探测/缓存/只读/超时/降级；运行中取消由既有子进程用例覆盖 |
+| Docker 容器 | **阻塞未实测** | 本机无 Docker/Podman，Registry 502；镜像构建/运行/状态挂载待具备环境复跑 |
+| 主要 NAS 架构/真实 NAS | 未实测（仅临时目录挂载失联/恢复演练通过） | 无真实 NAS 与挂载设备；不将临时演练计为 NAS 实机通过 |
+| GitHub Actions 远端 | 未实测 | 未触发远端运行（未经授权）；本地 YAML 解析与策略测试通过 |
+| 真实站点/翻译模型/人脸引擎 | 未测（按授权与部署范围） | 未访问真实账号/站点；本地 `local_ai` 未调用；3.14.11 无 slimeface 轮子，真实人脸检测不可用，替身结果不计作真实检测 |
+- 未测与阻塞清单（不混作通过）：真实 Windows 桌面交互；Docker 镜像构建/容器内运行与镜像标签摘要核验；真实 NAS 设备/架构与挂载失联实机；GitHub Actions 真实 runner 运行与联网测试；真实站点抓取、外部翻译模型、专用硬件；真实人脸引擎（3.14.11 不可用）。
+- 下一张可执行卡：V10。
