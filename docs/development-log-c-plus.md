@@ -1,0 +1,26 @@
+# JavSP 阶段 C+ 开发记录（V01 → V10）
+
+- 基线提交：`7ac6a7dbbb7db59e8f096d7bc56c19e820cd8bdf`
+- 目标解释器：标准 CPython 3.14.11（常规 GIL 构建）
+- 对照解释器：CPython 3.12.16（隔离环境 `.audit/cplus-v01/env312-lock`）
+- 平台：Windows 10 x64；SQLite 3.55.0；Poetry 2.5.3
+- 测试原则：仅临时目录、合成媒体、模拟站点/模型与真实 SQLite；不修改用户真实配置、数据库与媒体；不访问真实账号或外部站点
+- 详细发行说明：[releases/phase-c-plus.md](releases/phase-c-plus.md)（V10 汇总）
+- 基线清单：[releases/c-plus-baseline.md](releases/c-plus-baseline.md)
+
+## V01 冻结可复现的 C 基线
+
+- 状态：完成
+- 基线提交 / 变更集：`7ac6a7db` / 仅新增基线文档与 `.audit/cplus-v01/` 证据（不修改业务代码）
+- 文件：`docs/releases/c-plus-baseline.md`、`docs/development-log-c-plus.md`
+- 此前行为与复现：按附录 B 编写 `.audit/cplus-v01/test_repro_b1_b2.py`，在受审锁环境复现 B1（after_publish 后同 inode 改写仍记 published）与 B2 五个场景，结果与任务书证据一致。
+- 平台 / Python / 依赖锁摘要：Windows x64；对照 3.12.16；`poetry.lock` SHA-256 `170ca41b…bd4d`（Poetry 1.8.3 生成，lock-version 2.0）。
+- 验收命令与结果：
+  - 隔离 3.12.16 环境由 `poetry install --with dev,gui --no-root` 重建成功。
+  - 全量 `pytest ... unittest/offline`：334 passed，88 warnings，退出码 0。
+  - 复查/补充/迁移 44 项：44 passed，16 warnings，退出码 0。
+  - `bench.py` `library_drill` + `c_stage_quality`：全部通过；`strategy_compare`/`cache_rounds` 请求数 32/16/8 与 8/8/0。
+- 日志和产物位置：`.audit/cplus-v01/`（manifest 摘要、JUnit XML、日志、bench 目录、复现脚本与日志）。
+- 回切材料：隔离 3.12.16 锁环境、现有 `.venv`、`dist_fixed/`、旧 Dockerfile 与 `docs/releases/phase-c.md` 回切步骤；详见 `docs/releases/c-plus-baseline.md`。
+- 未测环境 / 风险 / 阻塞：真实桌面交互、真实站点/模型、真实 FFprobe、真实人脸引擎、Docker、NAS、远端 CI 未测，已在基线文档列明。
+- 下一张可执行卡：R02b、R05b（可并行）。
