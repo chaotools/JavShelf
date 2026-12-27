@@ -28,7 +28,7 @@ lxml = {extras = ["html-clean"], version = "^5.2.1"}
 confz = "^2.0.1"
 pydantic-extra-types = "^2.9.0"
 pendulum = "^3.0.0"
-slimeface = "^2024.9.27"
+# slimeface 仅作可选人脸裁剪扩展，不进入最小运行集（V04）
 
 [tool.poetry.scripts]
 javsp = "javsp.__main__:entry"
@@ -51,6 +51,13 @@ optional = true
 
 [tool.poetry.group.gui.dependencies]
 PySide6-Essentials = "^6.8"
+
+# 可选人脸裁剪引擎：默认裁剪与最小安装不依赖此组，缺失时明确提示并回落默认裁剪
+[tool.poetry.group.face]
+optional = true
+
+[tool.poetry.group.face.dependencies]
+slimeface = "^2024.9.27"
 
 [build-system]
 requires = ["poetry-core>=1.0.0", "poetry-dynamic-versioning>=1.0.0,<2.0.0"]

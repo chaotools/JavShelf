@@ -30,7 +30,7 @@ pretty_errors.configure(display_link=True)
 
 
 from javsp.print import TqdmOut
-from javsp.cropper import Cropper, get_cropper
+from javsp.cropper import Cropper, get_cropper, report_crop_outcome
 
 
 logger = logging.getLogger('main')
@@ -934,7 +934,8 @@ def process_poster(movie: Movie):
         crop_engine = Cfg().summarizer.cover.crop.engine
     cropper = get_cropper(crop_engine)
     fanart_image = Image.open(movie.fanart_file)
-    fanart_cropped = cropper.crop(fanart_image)
+    fanart_cropped, crop_report = cropper.crop_report(fanart_image)
+    report_crop_outcome(crop_report, logger)
 
     if Cfg().summarizer.cover.add_label:
         if movie.hard_sub:

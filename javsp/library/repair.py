@@ -1565,7 +1565,7 @@ download_image = _default_download_image
 
 
 def _apply_crop_and_labels(fanart_path, metadata, cfg):
-    from javsp.cropper import get_cropper
+    from javsp.cropper import get_cropper, report_crop_outcome
     from javsp.lib import resource_path
     from javsp.image import add_label_to_poster, LabelPostion
     image = Image.open(fanart_path)
@@ -1584,7 +1584,8 @@ def _apply_crop_and_labels(fanart_path, metadata, cfg):
             except re.error:
                 continue
     cropper = get_cropper(use_crop_engine)
-    cropped = cropper.crop(image)
+    cropped, crop_report = cropper.crop_report(image)
+    report_crop_outcome(crop_report, logger)
     if getattr(cfg.summarizer.cover, 'add_label', False):
         if metadata.get('hard_sub'):
             mark = Image.open(os.path.abspath(resource_path('image/sub_mark.png')))

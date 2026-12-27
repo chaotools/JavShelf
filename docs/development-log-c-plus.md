@@ -60,3 +60,36 @@
   - 附录 B2 复现（`.audit/cplus-r05b/repro-b1-b2-after.log`）：正常对照 applied 两件一致；换源 failed/rolled_back=1，新内容留在原路径；正常回滚 failed/rolled_back=1，外部目标保留；A 目标被替换 partial/rolled_back=0，new! 原地保留并记录 target_identity_mismatch；A 源被占用 partial/rolled_back=0，两文件均保留并记录 source_occupied。
 - 未测环境、风险与阻塞：无真实大目录/网络盘样本；跨卷移动仍按既有 `rename_path_no_overwrite` 限制拒绝，不做静默复制。
 - 下一张可执行卡：V04。
+
+## V04 将人脸裁剪与默认安装解耦
+
+- 状态：完成
+- 基线提交 / 当前变更集：`b801a65` → 本卡提交 / `javsp/cropper/__init__.py`、`interface.py`、`slimeface_crop.py`、`javsp/__main__.py`、`javsp/library/repair.py`、`pyproject.toml`、`config.yml`、`unittest/offline/test_cplus_v04_crop_engine.py`、本文档
+- 此前行为与复现：`slimeface` 位于主依赖；`SlimefaceCropper` 裸 `except` 静默回落，无法区分模块缺失、DLL 失败、模型异常与未检测到脸，CLI/GUI 无可见提示；最小环境无法脱离该扩展安装。
+- 本次变更及兼容取舍：
+  - `pyproject.toml` 将 `slimeface` 移入可选 `face` 组（默认安装不安装），保留 `SlimefaceEngine(name='slimeface')` 配置模型与 `engine: null` 旧配置解析，不静默改写旧 YAML；`config.yml` 仅补充注释说明。
+  - `interface.py` 新增 `CropReport` 与 `crop_report()`，记录请求引擎、实际引擎、状态、原因、是否检测到脸与坐标；`crop()` 兼容返回图片。
+  - `slimeface_crop.py` 延迟导入并按五类分支处理：模块缺失 `module_missing`、原生 DLL 加载失败 `native_load_failed`、模型执行异常 `model_error`、未检测到脸 `no_face`、检测成功（按最高置信度人脸框裁剪）。失败统一回退 `DefaultCropper` 原裁剪位置，不改变既有海报覆盖规则。
+  - `report_crop_outcome()` 按任务 `run_id` 去重输出：成功走 INFO，回落走 WARNING，同任务重复影片不刷屏；`process_poster` 与 `repair._apply_crop_and_labels` 均接入，日志写入 `main`/repair 模块，CLI 直接可见、GUI 读取 `JavSP.log` 的 `main` 行与 WARNING 行可显示。
+- 引擎行为矩阵（可控替身验证，真实引擎另列）：
+
+| 分支 | 请求 | 实际 | 状态/原因 | 裁剪结果 |
+| --- | --- | --- | --- | --- |
+| 未配置 | None | default | ok | 默认裁剪（不导入 slimeface） |
+| 模块缺失 | slimeface | default | fallback / module_missing | 与默认裁剪逐字节一致 |
+| 原生 DLL 加载失败 | slimeface | default | fallback / native_load_failed | 与默认裁剪逐字节一致 |
+| 模型执行异常 | slimeface | default | fallback / model_error（含异常详情） | 与默认裁剪逐字节一致 |
+| 未检测到人脸 | slimeface | default | fallback / no_face | 与默认裁剪逐字节一致 |
+| 检测成功（替身） | slimeface | slimeface | ok / detected=True | 按最高置信度人脸框坐标裁剪，像素位置不同于默认右侧裁剪 |
+
+- 用户可见提示示例：
+  - `人脸裁剪引擎 slimeface 不可用：未安装模块（ModuleNotFoundError: No module named 'slimeface'），已回退为默认裁剪`
+  - `人脸裁剪引擎 slimeface 不可用：原生 DLL 加载失败（ImportError: DLL load failed ...），已回退为默认裁剪`
+  - `人脸裁剪引擎 slimeface 未检测到人脸，已回退为默认裁剪`
+  - `人脸裁剪引擎 slimeface 检测成功，已按人脸位置裁剪`
+- 平台 / Python / 依赖锁摘要：Windows x64；对照 3.12.16 锁环境；`poetry.lock` 待 V03 随解释器统一重建。
+- 验收命令与退出码：
+  - `pytest -q unittest/offline/test_cplus_v04_crop_engine.py`：9 passed，退出码 0（配置兼容 1、默认裁剪 1、五分支 5、任务去重与 GUI 过滤 1、作用域去重 1）。
+  - 全量 3.12 回归：356 passed，92 warnings，退出码 0；日志 `.audit/cplus-v04/full-312.log`。
+- 真实引擎状态：**未测且当前 3.14.11 不可用**——PyPI `slimeface 2024.9.27` 仅有 cp36–cp313 轮子与 sdist，无 cp314 轮子；本机 3.14.11 未安装该扩展。替身结果不计作真实人脸检测成功，不宣称与真实引擎功能等价。若交付环境依赖真实人脸效果，需在具备兼容轮子的 3.12/3.13 环境单独验收并作为 3.14 升级阻塞项记录。
+- 下一张可执行卡：V02。
