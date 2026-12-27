@@ -24,3 +24,20 @@
 - 回切材料：隔离 3.12.16 锁环境、现有 `.venv`、`dist_fixed/`、旧 Dockerfile 与 `docs/releases/phase-c.md` 回切步骤；详见 `docs/releases/c-plus-baseline.md`。
 - 未测环境 / 风险 / 阻塞：真实桌面交互、真实站点/模型、真实 FFprobe、真实人脸引擎、Docker、NAS、远端 CI 未测，已在基线文档列明。
 - 下一张可执行卡：R02b、R05b（可并行）。
+
+## R02b 修正发布尚未记账时的恢复判断
+
+- 状态：完成
+- 基线提交 / 当前变更集：`7ac6a7db` → 本卡提交 / `javsp/core/recovery.py`、`unittest/offline/test_cplus_r02b_recovery.py`、本文档
+- 此前行为与复现：`after_publish` 故障点（视频已移动、after 身份尚未记账）下，仅 intent 的 rename_file 因同 inode 直接判为已完成；附录 B1 复现为动作 `partial`、视频变更 `published`、成功事件 0，同 inode 等长改写 + mtime +2s 未被识别。
+- 本次变更及兼容取舍：
+  - `_rename_identity_matches`：无 after 时，同盘移动/硬链接也须核对大小、修改时间（`mtime_ns`）与可用 SHA-256；跨盘复制须大小、修改时间与摘要均一致，缺摘要不确认；旧记录缺身份/时间字段不自动确认；有 after 且无摘要时要求物理身份与修改时间同时可核对。
+  - 对账进入 `needs_review` 时把不确定路径写入动作错误、事件载荷与恢复视图 `paths`；已处于 `needs_review` 的动作在重复对账时跳过，禁用自动确认且不重复追加事件。
+  - 不改变数据库版本；不对大视频强制全量哈希（仍按 `fingerprint_file` 的 16 MiB 阈值）。
+- 平台 / Python / 依赖锁摘要：Windows x64；对照 3.12.16 锁环境；未改依赖锁。
+- 验收命令与退出码：
+  - `pytest -q unittest/offline/test_cplus_r02b_recovery.py unittest/offline/test_phase_c_review.py unittest/offline/test_phase_c_review_fixes.py unittest/offline/test_c04_commit_boundary.py unittest/offline/test_commit_journal.py unittest/offline/test_resume_undo.py`：51 passed，退出码 0。
+  - 全量 3.12 回归：347 passed（334 + 13 新增），92 warnings，退出码 0；日志 `.audit/cplus-r02b/full-312.log`。
+  - 附录 B1 复现（`.audit/cplus-r02b/repro-b1-b2-after.log`）：未改动组仍为动作 `partial`、视频变更 `published`、成功事件 0；改写组转为动作 `needs_review`、视频变更保持 `intent`、成功事件 0，连续两次对账结果一致且文件保留。
+- 未测环境、风险与阻塞：无真实媒体库样本；大文件若外部改写同时伪造 mtime 仍无法在不读全量摘要的前提下识别（按任务书不强制全量哈希）。
+- 下一张可执行卡：R05b、V04（依赖 R02b/R05b）。

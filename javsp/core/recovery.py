@@ -79,6 +79,8 @@ def _rename_identity_matches(row):
     size = expected.get('size')
     if size is None and after.get('size') is not None:
         size = after.get('size')
+    if size is None and before.get('size') is not None:
+        size = before.get('size')
     if size is not None and fp.get('size') != int(size):
         return False
     if after:
@@ -90,22 +92,34 @@ def _rename_identity_matches(row):
             return fp.get('sha256') == after.get('sha256')
         if expected.get('sha256'):
             return fp.get('sha256') == expected.get('sha256')
-        # 大文件无全量摘要：发布后记录的物理身份 + 大小 + 修改时间一致即可确认
-        return bool(after.get('file_key') and fp.get('file_key') == after.get('file_key'))
+        # 大文件无全量摘要：发布后记录的物理身份、大小与修改时间需同时可核对
+        return bool(after.get('file_key') and fp.get('file_key') == after.get('file_key')
+                    and after.get('mtime_ns') is not None)
     if before:
         before_key = before.get('file_key')
         current_key = fp.get('file_key')
         if before_key and current_key:
             if before_key == current_key:
-                # 同盘移动/硬链接：物理身份不变
+                # 同盘移动/硬链接：物理身份不变，但仍须核对大小、修改时间与可用摘要，
+                # 防止发布后、记账前对同一 inode 的原地改写被当成已验证文件。
+                if before.get('mtime_ns') is None:
+                    return False
+                if fp.get('mtime_ns') != before.get('mtime_ns'):
+                    return False
+                if before.get('sha256'):
+                    return fp.get('sha256') == before.get('sha256')
+                if expected.get('sha256'):
+                    return fp.get('sha256') == expected.get('sha256')
                 return True
-            # 跨盘复制：身份改变，需大小、修改时间与可用摘要均一致
+            # 跨盘复制：身份改变，需大小、修改时间与可用摘要均一致；缺少摘要时不确认
+            if before.get('mtime_ns') is None or fp.get('mtime_ns') != before.get('mtime_ns'):
+                return False
             if expected.get('mtime_ns') is not None and fp.get('mtime_ns') != expected.get('mtime_ns'):
                 return False
-            if before.get('mtime_ns') is not None and fp.get('mtime_ns') != before.get('mtime_ns'):
-                return False
-            if before.get('sha256'):
+            if before.get('sha256') and fp.get('sha256') is not None:
                 return fp.get('sha256') == before.get('sha256')
+            if expected.get('sha256') and fp.get('sha256') is not None:
+                return fp.get('sha256') == expected.get('sha256')
             return False
         if before.get('sha256') and fp.get('sha256') is not None:
             return fp.get('sha256') == before.get('sha256')
@@ -188,7 +202,8 @@ def reconcile_library(db, root=None, cfg=None, *, clock=None):
     for action in actions:
         action_id = action['action_id']
         status = action['status']
-        if status in _COMPLETED_ACTION_STATUSES:
+        if status in _COMPLETED_ACTION_STATUSES or status in _REVIEW_STATUSES:
+            # 已进入人工复核的动作禁用自动确认，重复对账保持现场与结论不变
             continue
         rows = jobs_mod.list_file_changes(db, action_id=action_id)
         if not rows:
@@ -227,17 +242,26 @@ def reconcile_library(db, root=None, cfg=None, *, clock=None):
             if action['action_type'] == repair_mod.ACTION_RENAME:
                 recovered_rename = True
         elif any(v == 'uncertain' for v in values):
+            uncertain_paths = []
+            for row in rows:
+                if classes.get(row['seq']) == 'uncertain':
+                    path = row.get('target_path') or row.get('path')
+                    if path and path not in uncertain_paths:
+                        uncertain_paths.append(path)
+            error_text = 'recovery_uncertain: 磁盘状态与提交意图不一致'
+            if uncertain_paths:
+                error_text += ': ' + '; '.join(str(p) for p in uncertain_paths)
             with db.write() as conn:
                 conn.execute(
                     'UPDATE actions SET status = ?, error = ?, updated_at = ? WHERE action_id = ?',
-                    ('needs_review', 'recovery_uncertain: 磁盘状态与提交意图不一致', now, action_id))
+                    ('needs_review', error_text, now, action_id))
                 run_id = action.get('run_id')
                 if run_id and conn.execute(
                         'SELECT 1 FROM runs WHERE run_id = ?', (run_id,)).fetchone():
                     jobs_mod.append_event(
                         conn, run_id, 'commit', 'action_needs_review', 'needs_review',
                         job_id=action.get('job_id'), item_id=action.get('item_id'),
-                        payload={'action_id': action_id})
+                        payload={'action_id': action_id, 'paths': uncertain_paths})
         elif any(v == 'completed' for v in values):
             # 部分文件已发布：保留已完成文件，剩余部分可在续作时补完
             with db.write() as conn:
@@ -347,6 +371,15 @@ def _build_recovery_view(db):
         if action.get('status') in _COMPLETED_ACTION_STATUSES:
             completed.append(entry)
         elif action.get('status') in _REVIEW_STATUSES:
+            review_paths = []
+            try:
+                for change in jobs_mod.list_file_changes(db, action_id=action['action_id']):
+                    path = change.get('target_path') or change.get('path')
+                    if path and path not in review_paths:
+                        review_paths.append(path)
+            except Exception:
+                review_paths = []
+            entry['paths'] = review_paths
             needs_review.append(entry)
         elif action.get('status') in ('pending', 'not_started', 'interrupted', 'partial', 'failed'):
             unexecuted.append(entry)
