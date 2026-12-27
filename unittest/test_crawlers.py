@@ -38,6 +38,17 @@ def test_crawler(crawler_params):
             pytest.skip(f"{site} 站点阻断: {e}")
         raise
 
+def _dmm_cover(url):
+    """仅归一同一 DMM 图片的 WebP 分发地址，仍严格比较目录和文件名。"""
+    if not url:
+        return url
+    parts = urlsplit(url)
+    if (parts.scheme == 'https' and parts.netloc == 'awsimgsrc.dmm.co.jp'
+            and parts.path.startswith('/pics_dig/digital/video/') and parts.query == 'f=webp'):
+        return 'https://pics.dmm.co.jp' + parts.path.removeprefix('/pics_dig')
+    return url
+
+
 def compare(avid, scraper, file):
     """从本地的数据文件生成Movie实例，并与在线抓取到的数据进行比较"""
     local = MovieInfo(from_file=file)
@@ -81,6 +92,8 @@ def compare(avid, scraper, file):
                 assert bool(v) == bool(local_vars.get(k, None))
             elif k == 'preview_video' and scraper in ['airav', 'javdb']:
                 assert bool(v) == bool(local_vars.get(k, None))
+            elif k == 'cover' and scraper == 'avwiki':
+                assert _dmm_cover(v) == _dmm_cover(local_vars.get(k))
             # JavBus采用免代理域名时图片地址也会是免代理域名，因此只比较path部分即可
             elif k == 'cover' and scraper == 'javbus':
                 assert urlsplit(v).path == urlsplit(local_vars.get(k, None)).path

@@ -113,3 +113,26 @@ def test_network_harness_never_treats_exceptions_as_valid_data(tmp_path, monkeyp
         monkeypatch.setattr(avwiki, 'parse_data', fail)
         with pytest.raises(type(error)):
             mod.test_crawler(('ABC-123', 'avwiki', str(test_data)))
+
+
+@pytest.mark.parametrize('snippet, expected', [
+    ('<div class="items_article_ReleaseDate"><time datetime="2017-11-30"></time></div>', '2017-11-30'),
+    ('<div class="items_article_left"><span>販売日：</span><b>2017年11月30日</b></div>', '2017-11-30'),
+    ('<script type="application/ld+json">{"@type":"VideoObject","datePublished":"2024-02-29T12:00:00Z"}</script>', '2024-02-29'),
+    ('<meta itemprop="datePublished" content="2025-02-29"/>', None),
+    ('<div class="items_article_left">Review: 2018/01/01</div>', None),
+])
+def test_fc2_verified_publication_dates(snippet, expected):
+    assert fc2._publish_date(fromstring(snippet)) == expected
+
+
+def test_cover_cdn_equivalence_is_specific(monkeypatch):
+    spec = importlib.util.spec_from_file_location('check_live', Path(__file__).parents[1] / 'test_crawlers.py')
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    spec.loader.exec_module(mod)
+    original = 'https://pics.dmm.co.jp/digital/video/abc/abcpl.jpg'
+    cdn = 'https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/abc/abcpl.jpg?f=webp'
+    assert mod._dmm_cover(cdn) == original
+    assert mod._dmm_cover(cdn.replace('abcpl', 'xyzpl')) != original
+    assert mod._dmm_cover(cdn.replace('dmm.co.jp', 'example.org')) != original

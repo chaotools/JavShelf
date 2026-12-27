@@ -1,5 +1,7 @@
 """从FC2官网抓取数据"""
+import json
 import logging
+from datetime import date
 import re
 from urllib.parse import parse_qs, urlsplit
 from requests.exceptions import RequestException
@@ -33,6 +35,39 @@ def get_movie_score(fc2_id):
         return final_score
 
 
+def _publish_date(html):
+    """只接受有发布日期标记的日期，避免把评论、缩略图或其他商品时间当成发行日。"""
+    values = html.xpath(
+        "//*[@itemprop='datePublished']/@content | //*[@itemprop='datePublished']/@datetime | "
+        "//meta[@property='article:published_time']/@content")
+    for tag in html.xpath("//*[contains(translate(@class,'RD','rd'),'items_article_releasedate')]"):
+        values.append(tag.text_content())
+        values.extend(tag.xpath('.//time/@datetime'))
+    labels = re.compile(r'(?:販売(?:開始)?日|配信開始日|発売日|开始销售日|销售日期|發售日|販售日|Release Date|Sale Date)\s*[:：]?\s*(\d{4}[/年.-]\d{1,2}[/月.-]\d{1,2})', re.I)
+    for node in html.xpath("//div[contains(@class,'items_article_headerInfo') or @class='items_article_left']"):
+        text = ' '.join(node.xpath('.//text()[not(ancestor::script or ancestor::style)]'))
+        values.extend(labels.findall(text))
+    for script in html.xpath("//script[@type='application/ld+json']/text()"):
+        try:
+            data = json.loads(script)
+        except ValueError:
+            continue
+        entries = data if isinstance(data, list) else [data]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get('@type') in ('Product', 'VideoObject', 'Movie'):
+                values.extend([entry.get('datePublished'), entry.get('releaseDate')])
+    for value in values:
+        match = re.search(r'\b(\d{4})[/年.-](\d{1,2})[/月.-](\d{1,2})(?!\d)', str(value))
+        if match:
+            try:
+                return date(*map(int, match.groups())).isoformat()
+            except ValueError:
+                continue
+    return None
+
+
 def parse_data(movie: MovieInfo):
     """解析指定番号的影片数据"""
     # 去除番号中的'FC2'字样
@@ -60,11 +95,7 @@ def parse_data(movie: MovieInfo):
     duration_str = container.xpath("normalize-space(.//p[@class='items_article_info'])")
     producer = container.xpath("normalize-space(.//li[normalize-space(text())='by']/a)") or None
     genre = container.xpath(".//a[@class='tag tagTag']/text()")
-    date_str = container.xpath("string(.//div[contains(@class,'items_article_Releasedate')])")
-    if not date_str.strip():
-        date_str = html.xpath("string(//meta[@itemprop='datePublished']/@content)")
-    date = re.search(r'(\d{4})[/-](\d{1,2})[/-](\d{1,2})', date_str)
-    publish_date = f'{date[1]}-{date[2]:0>2}-{date[3]:0>2}' if date else None
+    publish_date = _publish_date(html)
     preview_pics = container.xpath(".//ul[@data-feed='sample-images']/li/a/@href")
     if not title or not (preview_pics or thumb_pic):
         raise WebsiteError('FC2 缺少标题或封面')
