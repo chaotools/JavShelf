@@ -197,7 +197,7 @@ def test_fanza_search_must_keep_requested_cid(monkeypatch):
     from lxml.html import fromstring
 
     links = ''.join(
-        f'<li><div><p><a href="https://example.invalid/digital/videoa/-/detail/=/cid={cid}/">x</a></p></div></li>'
+        f'<li><div><p><a href="https://www.dmm.co.jp/digital/videoa/-/detail/=/cid={cid}/">x</a></p></div></li>'
         for cid in ['abc00123', 'xyz00999']
     )
     doc = fromstring(f'<ul id="list">{links}</ul>')

@@ -1,4 +1,5 @@
 import os
+import json
 import sys
 import logging
 import pytest
@@ -11,7 +12,7 @@ data_dir = os.path.join(file_dir, 'data')
 sys.path.insert(0, os.path.abspath(os.path.join(file_dir, '..')))
 
 from javsp.datatype import MovieInfo
-from javsp.web.exceptions import CrawlerError, SiteBlocked
+from javsp.web.exceptions import MovieNotFoundError, SiteBlocked
 
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ def test_crawler(crawler_params):
         logger.warning(f"{site} 连接超时: {params}")
         if os.getenv('GITHUB_ACTIONS'):
             pytest.skip(f"{site} 连接超时: {params}")
+        raise
     except requests.exceptions.RequestException as e:
         if os.getenv('GITHUB_ACTIONS'):
             pytest.skip(f"{site} 网络不可用: {params}: {e}")
@@ -39,6 +41,8 @@ def test_crawler(crawler_params):
 def compare(avid, scraper, file):
     """从本地的数据文件生成Movie实例，并与在线抓取到的数据进行比较"""
     local = MovieInfo(from_file=file)
+    with open(file, encoding='utf-8') as source:
+        first_match = json.load(source).get('expect_first_match', False)
     if scraper != 'fanza':
         online = MovieInfo(avid)
     else:
@@ -52,17 +56,20 @@ def compare(avid, scraper, file):
     else:
         parse_data = getattr(mod, 'parse_data')
 
-    parsed = False
     try:
         parse_data(online)
-        parsed = True
-    except SiteBlocked as e:
-        if os.getenv('GITHUB_ACTIONS'):
+    except MovieNotFoundError:
+        # 只有明确的空样本允许“未找到”。解析异常和请求失败必须保留原始原因。
+        if any(v for k, v in vars(local).items() if k not in ('dvdid', 'cid')):
             raise
-        logger.warning(e)
         return
-    except (CrawlerError, requests.exceptions.ReadTimeout) as e:
-        logger.info(e)
+
+    if first_match:
+        # 此类样本只验证重号选择，原本是刻意留空的负例。
+        assert online.dvdid == local.dvdid == avid.upper()
+        assert online.url == local.url and online.url
+        assert online.title and online.cover
+        return
 
     try:
         # 解包数据再进行比较，以便测试不通过时快速定位不相等的键值
@@ -86,6 +93,7 @@ def compare(avid, scraper, file):
                     online_tmp = {name: urlsplit(url).path for name, url in v.items()}
                 assert local_tmp == online_tmp
             elif k == 'preview_pics' and scraper == 'javbus':
+                local_tmp, online_tmp = [], []
                 local_pics = local_vars.get(k)
                 if local_pics:
                     local_tmp = [urlsplit(i).path for i in local_pics]
@@ -105,7 +113,7 @@ def compare(avid, scraper, file):
                 assert v == local_vars.get(k, None)
     except AssertionError:
         # 仅在抓取成功且显式指定环境变量时更新测试数据，避免失败时把样本覆盖成空数据
-        if parsed and os.getenv('JAVSP_UPDATE_FIXTURES') == '1':
+        if os.getenv('JAVSP_UPDATE_FIXTURES') == '1':
             online.dump(file)
             logger.warning(f"已更新测试数据: {file}")
         raise

@@ -1,8 +1,9 @@
 {
-  "注": "此文件用来测试多影片同番号的处理，各字段故意为空",
-  "dvdid": "midv-001",
+  "注": "同番号有多个结果时应选中首个完全匹配项，并获得标题和封面",
+  "expect_first_match": true,
+  "dvdid": "MIDV-001",
   "cid": null,
-  "url": null,
+  "url": "https://javdb.com/v/87PEx",
   "plot": null,
   "cover": null,
   "big_cover": null,

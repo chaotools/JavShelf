@@ -204,7 +204,7 @@ def is_connectable(url, timeout=3):
     """测试与指定url的连接"""
     try:
         r = requests.get(url, headers=headers, proxies=read_proxy(), timeout=timeout)
-        return True
+        return 200 <= r.status_code < 300
     except requests.exceptions.RequestException as e:
         logger.debug(f"Not connectable: {url}\n" + repr(e))
         return False

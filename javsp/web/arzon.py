@@ -1,24 +1,31 @@
 """从arzon抓取数据"""
-import os
-import sys
 import logging
 import re
 
 from javsp.web.base import request_get
 from javsp.web.exceptions import *
 from javsp.datatype import MovieInfo
-import requests
+from urllib.parse import urljoin
 from lxml import html
 
 logger = logging.getLogger(__name__)
 base_url = "https://www.arzon.jp"
 
+
+def check_response(response):
+    if response.status_code in (403, 429):
+        raise SiteBlocked(f'Arzon 拒绝访问 (HTTP {response.status_code})')
+    response.raise_for_status()
+    if b'assets.abovedomains.com/javascript/forsale' in response.content:
+        raise WebsiteError('Arzon 域名已停放，未提供影片目录')
+
+
 def get_cookie():
-    # https://www.arzon.jp/index.php?action=adult_customer_agecheck&agecheck=1&redirect=https%3A%2F%2Fwww.arzon.jp%2F
-    skip_verify_url = "http://www.arzon.jp/index.php?action=adult_customer_agecheck&agecheck=1"
-    session = requests.Session()
-    session.get(skip_verify_url, timeout=(12, 7))
-    return session.cookies.get_dict()
+    response = request_get(f'{base_url}/index.php?action=adult_customer_agecheck&agecheck=1',
+                           delay_raise=True)
+    check_response(response)
+    return response.cookies.get_dict()
+
 
 def parse_data(movie: MovieInfo):
     """解析指定番号的影片数据"""
@@ -28,7 +35,8 @@ def parse_data(movie: MovieInfo):
     # url = f'{base_url}/imagelist.html?q={full_id}'
     r = request_get(url, cookies, delay_raise=True)
     if r.status_code == 404:
-      raise MovieNotFoundError(__name__, movie.dvdid)
+        raise MovieNotFoundError(__name__, movie.dvdid)
+    check_response(r)
     # https://stackoverflow.com/questions/15830421/xml-unicode-strings-with-encoding-declaration-are-not-supported
     data = html.fromstring(r.content)
 
@@ -36,9 +44,13 @@ def parse_data(movie: MovieInfo):
     if len(urls) == 0:
         raise MovieNotFoundError(__name__, movie.dvdid)
 
-    item_url = base_url + urls[0]
+    item_url = urljoin(base_url, urls[0])
+    if not item_url.startswith(base_url + '/'):
+        raise WebsiteError('Arzon 返回外部详情链接')
     e = request_get(item_url, cookies, delay_raise=True)
-    item =  html.fromstring(e.content)
+    check_response(e)
+    item = html.fromstring(e.content)
+    video_type = genre = None
 
     title = item.xpath("//div[@class='detail_title_new2']//h1/text()")[0]
     cover = item.xpath("//td[@align='center']//a/img/@src")[0]
@@ -74,17 +86,13 @@ def parse_data(movie: MovieInfo):
       elif key == "タグ：":
         genre  = value
 
-    genres = ''
-    if video_type:
-      genres = [video_type]
-    if(genre != None):
-      genres.append(genre)
+    genres = [tag for tag in (video_type, genre) if tag]
 
     movie.genre = genres
     movie.url = item_url
     movie.title = title
     movie.plot = plot
-    movie.cover = f'https:{cover}'
+    movie.cover = urljoin(base_url, cover)
     movie.preview_pics = preview_pics
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """从av-wiki抓取数据"""
 import logging
+from urllib.parse import urljoin
 
 
 from javsp.web.base import *
@@ -15,47 +16,55 @@ def parse_data(movie: MovieInfo):
     Args:
         movie (MovieInfo): 要解析的影片信息，解析后的信息直接更新到此变量内
     """
-    movie.url = url = f'{base_url}/{movie.dvdid}'
+    url = f'{base_url}/{movie.dvdid}'
     resp = request_get(url, delay_raise=True)
     if resp.status_code == 404:
         raise MovieNotFoundError(__name__, movie.dvdid)
+    resp.raise_for_status()
     html = resp2html(resp)
-
-    cover_tag = html.xpath("//header/div/a[@class='image-link-border']/img")
-    if cover_tag:
-        try:
-            srcset = cover_tag[0].get('srcset').split(', ')
-            src_set_urls = {}
-            for src in srcset:
-                url, width = src.split()
-                width = int(width.rstrip('w'))
-                src_set_urls[width] = url
-            max_pic = sorted(src_set_urls.items(), key=lambda x:x[0], reverse=True)
-            movie.cover = max_pic[0][1]
-        except:
-            movie.cover = cover_tag[0].get('src')
-    body = html.xpath("//section[@class='article-body']")[0]
-    title = body.xpath("div/p/text()")[0]
-    title = title.replace(f"【{movie.dvdid}】", '')
-    cite_url = body.xpath("div/cite/a/@href")[0]
-    cite_url = cite_url.split('?aff=')[0]
-    info = body.xpath("dl[@class='dltable']")[0]
-    dt_txt_ls, dd_tags = info.xpath("dt/text()"), info.xpath("dd")
+    sections = html.xpath("//section[contains(concat(' ',normalize-space(@class),' '),' article-body ')]")
+    if not sections:
+        if html.xpath("//title[contains(.,'请稍候') or contains(.,'Just a moment')]") or '正在验证您的请求' in html.text_content():
+            raise SiteBlocked('AV-Wiki 返回验证页')
+        raise WebsiteError('AV-Wiki 缺少正文')
+    body = sections[0]
+    title = body.xpath("normalize-space((./div/p)[1])").removeprefix(f"【{movie.dvdid}】").strip()
+    info = body.xpath(".//dl[contains(@class,'dltable')]")
+    if not title or not info:
+        raise WebsiteError('AV-Wiki 缺少标题或信息表')
     data = {}
-    for dt_txt, dd in zip(dt_txt_ls, dd_tags):
-        dt_txt = dt_txt.strip()
-        a_tag = dd.xpath('a')
-        if len(a_tag) == 0:
-            dd_txt = dd.text.strip()
-        else:
-            dd_txt = [i.text.strip() for i in a_tag]
-        if isinstance(dd_txt, list) and dt_txt != 'AV女優名':    # 只有女优名以列表的数据格式保留
-            dd_txt = dd_txt[0]
-        data[dt_txt] = dd_txt
+    for dt in info[0].xpath('dt'):
+        key = dt.text_content().strip()
+        dd = dt.getnext()
+        if dd is None or dd.tag != 'dd':
+            continue
+        values = [a.text_content().strip() for a in dd.xpath('.//a') if a.text_content().strip()]
+        if not values and dd.text_content().strip():
+            values = [dd.text_content().strip()]
+        if values:
+            data[key] = values if key == 'AV女優名' else values[0]
+    dvdid = data.get('メーカー品番', movie.dvdid)
+    if dvdid.upper() != movie.dvdid.upper():
+        raise WebsiteError('AV-Wiki 品番不匹配')
 
-    ATTR_MAP = {'メーカー': 'producer', 'AV女優名': 'actress', 'メーカー品番': 'dvdid', 'シリーズ': 'serial', '配信開始日': 'publish_date'}
-    for key, attr in ATTR_MAP.items():
-        setattr(movie, attr, data.get(key))
+    covers = html.xpath("//header//a[contains(@class,'image-link-border')]//img")
+    if covers:
+        img = covers[0]
+        sizes = {}
+        for spec in (img.get('data-srcset') or img.get('srcset') or '').split(','):
+            fields = spec.split()
+            if len(fields) == 2 and fields[1].endswith('w') and fields[1][:-1].isdigit():
+                sizes[int(fields[1][:-1])] = fields[0]
+        cover = sizes[max(sizes)] if sizes else img.get('data-src') or img.get('src')
+    else:
+        cover = html.xpath("string(//meta[@property='og:image']/@content)")
+    movie.cover = urljoin(resp.url, cover) if cover else None
+    movie.url = url
+    movie.dvdid = dvdid
+    movie.producer = data.get('メーカー')
+    movie.actress = data.get('AV女優名')
+    movie.serial = data.get('シリーズ')
+    movie.publish_date = data.get('配信開始日')
     movie.title = title
     movie.uncensored = False    # 服务器在日本且面向日本国内公开发售，不会包含无码片
 

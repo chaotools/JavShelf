@@ -1,6 +1,9 @@
 """获取各个网站的免代理地址"""
 import re
 import sys
+import logging
+from requests.exceptions import RequestException
+from javsp.web.exceptions import CrawlerError
 
 from javsp.web.base import is_connectable, get_html, get_resp_text, request_get
 
@@ -24,7 +27,8 @@ def get_proxy_free_url(site_name: str, prefer_url=None) -> str:
         try:
             urls = get_urls()
             return _choose_one(urls)
-        except:
+        except (RequestException, CrawlerError) as exc:
+            logging.getLogger(__name__).warning('%s 地址发现失败: %s', site_name, exc)
             return ''
     else:
         raise Exception("Dont't know how to get proxy-free url for " + site_name)
@@ -51,11 +55,12 @@ def _get_javbus_urls() -> list:
 
 def _get_javlib_urls() -> list:
     html = get_html('https://github.com/javlibcom')
-    text = html.xpath("//div[@class='p-note user-profile-bio mb-3 js-user-profile-bio f4']")[0].text_content()
-    match = re.search(r'[\w\.]+', text, re.A)
-    if match:
-        domain = f'https://www.{match.group(0)}.com'
-        return [domain]
+    bio = html.xpath("//*[contains(concat(' ', normalize-space(@class), ' '), ' user-profile-bio ')]")
+    if not bio:
+        return []
+    text = bio[0].text_content().strip()
+    match = re.fullmatch(r'=*\s*(?:https://)?(?:www\.)?([a-z0-9-]+)(?:\.com)?/?\s*=*', text, re.I)
+    return [f'https://www.{match[1]}.com'] if match else []
 
 
 def _get_javdb_urls() -> list:
@@ -67,6 +72,7 @@ def _get_javdb_urls() -> list:
             match = re.search(r'\$officialUrl\s*=\s*"(https://(?:[\d\w][-\d\w]{1,61}[\d\w]\.){1,2}[a-z]{2,})"', text, flags=re.I | re.A)
             if match:
                 return [match.group(1)]
+    return []
 
 
 if __name__ == "__main__":

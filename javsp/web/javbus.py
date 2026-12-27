@@ -15,7 +15,7 @@ permanent_url = 'https://www.javbus.com'
 if Cfg().network.proxy_server is not None:
     base_url = permanent_url
 else:
-    base_url = str(Cfg().network.proxy_free[CrawlerID.javbus])
+    base_url = str(Cfg().network.proxy_free.get(CrawlerID.javbus, permanent_url)).rstrip('/')
 
 
 def parse_data(movie: MovieInfo):
@@ -28,6 +28,10 @@ def parse_data(movie: MovieInfo):
     # 站点未收到合适的 Accept-Language 等请求头时会302跳转到年龄验证/人机验证页
     if 'driver-verify' in resp.url or 'Age Verification' in resp.text[:3000]:
         raise SiteBlocked('JavBus: 触发了站点的年龄验证/人机验证，请稍后重试或更换网络')
+    if resp.status_code == 404:
+        raise MovieNotFoundError(__name__, movie.dvdid)
+    if resp.status_code >= 400:
+        resp.raise_for_status()
     html = resp2html(resp)
     # 引入登录验证后状态码不再准确，因此还要额外通过检测标题来确认是否发生了404
     page_title = html.xpath('/html/head/title/text()')

@@ -1,13 +1,14 @@
 import os
 import sys
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from javsp.web.proxyfree import *
 
 
-def test_get_url():
-    assert get_proxy_free_url('javlib') != ''
-    assert get_proxy_free_url('javdb') != ''
+@pytest.mark.parametrize('site', ['javlib', 'javdb'])
+def test_get_url(site):
+    assert get_proxy_free_url(site), f'{site} 未发现可用地址'
 
 
 def test_get_url_with_prefer():

@@ -32,7 +32,8 @@ def parse_data(movie: MovieInfo):
         movie (MovieInfo): 要解析的影片信息，解析后的信息直接更新到此变量内
     """
     url = f'{base_url}/{movie.dvdid}'
-    r = request.get(url)
+    # 默认入口随地域切换简繁，显式请求简体，持久化仍使用无语言前缀的地址。
+    r = request.get(f'{base_url}/zh/{movie.dvdid}')
     # 找不到影片时会被重定向到主页，能正常打开时地址中会保留番号（可能附带语言前缀）
     if movie.dvdid.lower() not in r.url.lower():
         raise MovieNotFoundError(__name__, movie.dvdid)

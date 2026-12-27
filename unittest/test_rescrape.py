@@ -163,6 +163,7 @@ def test_javbus_empty_page_raises_website_error(monkeypatch):
 
     class Resp:
         url = 'https://www.javbus.com/ABC-123'
+        status_code = 200
         text = ''
 
     monkeypatch.setattr(javbus, 'request_get', lambda *a, **k: Resp())

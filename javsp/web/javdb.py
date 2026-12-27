@@ -19,7 +19,7 @@ permanent_url = 'https://javdb.com'
 if Cfg().network.proxy_server is not None:
     base_url = permanent_url
 else:
-    base_url = str(Cfg().network.proxy_free[CrawlerID.javdb])
+    base_url = str(Cfg().network.proxy_free.get(CrawlerID.javdb, permanent_url)).rstrip('/')
 
 
 def _new_request(cookies=None):
