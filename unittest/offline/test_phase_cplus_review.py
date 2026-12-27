@@ -176,8 +176,11 @@ def test_docker_python_heredoc_passes_stdin():
     """Static workflow check only. A real container test is still required."""
     workflow = Path(naming.__file__).resolve().parents[2] / '.github/workflows/docker-build.yml'
     data = yaml.safe_load(workflow.read_text(encoding='utf-8'))
-    publish = data['jobs']['build-and-push']
-    assert publish['if'] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+    assert set(data['jobs']) == {'verify-image'}
+    assert set(data.get('on', data.get(True))) == {'workflow_dispatch'}
+    assert 'docker push' not in workflow.read_text(encoding='utf-8')
+    assert all(step.get('with', {}).get('push', False) is False
+               for step in data['jobs']['verify-image']['steps'])
     found = False
     for job in data['jobs'].values():
         for step in job.get('steps', []):
@@ -219,3 +222,10 @@ def test_conflicting_legacy_evidence(tmp_path, field):
     fp = fingerprint_file(target)
     row = dict(target_path=str(target), expected=fp, after=fp, before={**fp, field: 0 if field != 'sha256' else 'f'*64})
     assert not recovery._rename_identity_matches(row)
+
+
+def test_javshelf_windows_only_build():
+    workflow = Path(naming.__file__).resolve().parents[2] / '.github/workflows/cx_freeze.yml'
+    jobs = yaml.safe_load(workflow.read_text(encoding='utf-8'))['jobs']
+    assert set(jobs) == {'build'}
+    assert jobs['build']['strategy']['matrix']['os'] == ['windows-latest']

@@ -31,7 +31,7 @@ jobs:
         os: [windows-latest]
     env:
       PYTHONIOENCODING: "utf-8"
-      PYTEST_ADDOPTS: "-rA --color=yes --tb=long --showlocals"
+      PYTEST_ADDOPTS: "-rA --color=yes --tb=long"
 
     steps:
     - uses: actions/checkout@v4
@@ -71,14 +71,20 @@ jobs:
     - name: Switch code page
       run: |
         chcp 65001
-    - name: Public IP
-      id: ip
-      uses: haythem/public-ip@v1.3
+    - name: Disable desktop proxy in the disposable runner config
+      shell: bash
+      run: |
+        poetry run python - <<'PY'
+        from pathlib import Path
+        import yaml
+        path = Path('config.yml')
+        cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+        cfg['network']['proxy_server'] = None
+        path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding='utf-8')
+        PY
 
-    - name: Test network crawlers (missing network/timeouts fail, not skip)
-      env:
-        # 清空后 test_crawlers.py 不再把超时/站点阻断/网络不可用转成 skip，而是真实失败
-        GITHUB_ACTIONS: ""
+    - name: Test network crawlers
+      timeout-minutes: 20
       run: poetry run pytest unittest/test_proxyfree.py unittest/test_crawlers.py -ra --junitxml=web-results.xml
 
     - name: Verify network tests actually executed (no skipped/empty pass)

@@ -1,16 +1,7 @@
-name: Build and Push Docker image
+name: Manual container verification (no publishing)
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
-
-env:
-  # Use docker.io for Docker Hub if empty
-  REGISTRY: ghcr.io
-  # github.repository as <account>/<repo>
-  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   verify-image:
@@ -106,61 +97,4 @@ jobs:
         test "$rc" -eq 1
         grep -Fq '未找到影片文件' "$tmp/rescan.log"
         docker run --rm --network none --entrypoint /app/.venv/bin/python \
-          -v "$tmp/state:/state:ro" javsp-ci:verify -c "import sqlite3; c=sqlite3.connect('/state/library.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert c.execute('PRAGMA user_version').fetchone()[0]==4; assert c.execute('SELECT COUNT(*) FROM actions WHERE status=?', ('committed',)).fetchone()[0]==1; print('state db ok')"
-
-    - name: Save verified image for tagged releases
-      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-      run: docker save javsp-ci:verify -o "$RUNNER_TEMP/verified.tar"
-
-    - uses: actions/upload-artifact@v4
-      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-      with:
-        name: verified-image
-        path: ${{ runner.temp }}/verified.tar
-        retention-days: 1
-        if-no-files-found: error
-
-  build-and-push:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    name: Build and push Docker image
-    needs: verify-image
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-    - name: Check out code
-      uses: actions/checkout@v4
-      with:
-        # Fetch all history for all tags and branches
-        fetch-depth: 0
-
-    - name: Log in to GitHub Container Registry
-      uses: docker/login-action@v2
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Docker meta
-      id: meta
-      uses: docker/metadata-action@v5
-      with:
-        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-
-    - uses: actions/download-artifact@v4
-      with:
-        name: verified-image
-        path: ${{ runner.temp }}
-
-    - name: Push verified image
-      env:
-        IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
-      run: |
-        set -euo pipefail
-        docker load -i "$RUNNER_TEMP/verified.tar"
-        while IFS= read -r tag; do
-          docker tag javsp-ci:verify "$tag"
-          docker push "$tag"
-        done <<< "$IMAGE_TAGS"
+          -v "$tmp/state:/state:ro" javsp-ci:verify -c "import sqlite3, shutil; shutil.copytree('/state', '/tmp/check-state'); c=sqlite3.connect('/tmp/check-state/library.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert c.execute('PRAGMA user_version').fetchone()[0]==4; assert c.execute('SELECT COUNT(*) FROM actions WHERE status=?', ('committed',)).fetchone()[0]==1; print('state db ok')"

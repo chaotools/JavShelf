@@ -1,6 +1,8 @@
 ![JavSP](./image/JavSP.svg)
 
-# Jav Scraper Package
+# JavShelf
+
+JavShelf 基于 [JavSP](https://github.com/Yuukiy/JavSP) 开发，仅为 Windows x64 提供打包版本。可执行文件沿用 JavSP.exe 和 JavSP-GUI.exe。下文其他平台说明仅供查阅上游历史。
 
 **汇总多站点数据的AV元数据刮削器**
 
