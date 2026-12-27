@@ -93,3 +93,46 @@
   - 全量 3.12 回归：356 passed，92 warnings，退出码 0；日志 `.audit/cplus-v04/full-312.log`。
 - 真实引擎状态：**未测且当前 3.14.11 不可用**——PyPI `slimeface 2024.9.27` 仅有 cp36–cp313 轮子与 sdist，无 cp314 轮子；本机 3.14.11 未安装该扩展。替身结果不计作真实人脸检测成功，不宣称与真实引擎功能等价。若交付环境依赖真实人脸效果，需在具备兼容轮子的 3.12/3.13 环境单独验收并作为 3.14 升级阻塞项记录。
 - 下一张可执行卡：V02。
+
+## V02 统一解释器为 CPython 3.14.11
+
+- 状态：完成（与 V03 同一变更批次提交）
+- 基线提交 / 当前变更集：`788cb49` → 本卡与 V03 合并提交 / `pyproject.toml`、`.python-version`、`.gitignore`、`.envrc`、`tools/check_runtime.py`、`unittest/offline/test_cplus_v02_runtime.py`、本文档
+- 此前行为与复现：项目约束为 `<3.13,>=3.10`，CI/Docker 使用 3.10/3.12；无发布前解释器检查入口。
+- 本次变更及兼容取舍：
+  - `pyproject.toml` 项目 Python 约束精确锁定 `>=3.14.11,<3.14.12`；新增受版本控制的 `.python-version`（`3.14.11`），`.gitignore` 不再忽略该文件；`.envrc` 注明固定解释器与检查命令。
+  - 新增 `tools/check_runtime.py`（支持 `--json`）：检查 CPython 实现、精确三段版本、`Py_GIL_DISABLED` 与 `sys._is_gil_enabled()` 常规 GIL 构建、64 位架构；失败退出码 1，错误同时包含期望 `3.14.11` 与当前版本/构建信息。
+  - 候选环境为独立虚拟环境 `.audit/cplus-v03/env314`（`uv venv --python 3.14.11`，通过 `VIRTUAL_ENV` 与 `POETRY_VIRTUALENVS_CREATE=false` 指定给 Poetry，未改动全局 Python 与用户 Poetry 配置）；Poetry 工具自身环境位于 `AppData/Roaming/uv/tools/poetry`（同为 3.14.11，独立于项目解释器）。
+  - 操作记录：首次 `poetry env use` 因项目内已有 `.venv` 自动重建了 `.venv`；已按基线冻结清单（`.audit/cplus-v01/requirements-py312-baseline.txt`）恢复 `.venv` 为 3.12.16 原依赖集合，后续候选与对照均使用独立目录 `.audit/cplus-v03/env314*` / `.audit/cplus-v01/env312-lock`，不再触碰 `.venv`。
+- 解释器自检证据：`.audit/cplus-v02/runtime-selfcheck.log`
+  - 3.12.16：退出码 1，`ERROR: Python 版本不符：期望 3.14.11，当前 cpython 3.12.16`
+  - 3.14.11：退出码 0，`Py_GIL_DISABLED=0 gil_enabled=True`，`OK: 解释器符合 CPython 3.14.11 常规 GIL 构建要求`
+  - 单元测试：`test_cplus_v02_runtime.py` 11 passed（3.12/3.15/补丁版本/自由线程/非 CPython/32 位反例与元数据断言）。
+- 版本引用清单（V08 处理项，历史发布说明保留原版本）：
+  - `.github/workflows/cx_freeze.yml:41,44`、`test-basic-funcs.yml:33,36`、`test-web-funcs.yml:35,38`：`Setup Python 3.10` / `python-version: '3.10'`
+  - `docker/Dockerfile:1,19`：`python:3.12-slim` 两阶段
+  - `README.md:15`：`Python 3.10` 徽章
+  - `pyproject.toml` 已更新；`setup.py`、测试脚本与 `tools/` 无旧解释器硬编码。
+- 未测环境、风险与阻塞：真实 CI runner 与 Docker 镜像待 V08/V09；后续 3.14 补丁版本必须显式更新约束并重跑检查。
+- 下一张可执行卡：V03。
+
+## V03 重建 Poetry 锁并验证最小安装
+
+- 状态：完成
+- 基线提交 / 当前变更集：与 V02 合并提交 / `pyproject.toml`、`poetry.lock`、`docs/releases/c-plus-dependency-diff.md`、本文档
+- 此前行为与复现：旧锁由 Poetry 1.8.3 生成（lock-version 2.0），主依赖含 slimeface，关键包仅支持旧解释器/旧约束，`poetry install` 在 3.14.11 下无法解析。
+- 本次变更及兼容取舍：
+  - 直接依赖按附录 C 升级：Pillow 13.0.0、lxml 6.2.1（保留 html-clean extra）、pywin32 ^312、cx_Freeze ^8.8.0、PySide6-Essentials ^6.12.1、pydantic 2.14.4 + pydantic-core 2.50.5（均直接声明）、pydantic-extra-types ^2.11.1、confz ^2.1.0、pendulum ^3.3.0、tqdm 4.70.2、requests 2.34.2、cryptography ^51.0.1、pycryptodome ^4.8.0、PyYAML ^6.0.5（直接声明）、pytest ^9.2.0、types-lxml ^2026.2.16；slimeface 移入可选 `face` 组，不进入最小/开发/GUI 安装集。
+  - 使用 Poetry 2.5.3 + poetry-dynamic-versioning 1.10.2，从零执行 `poetry lock --regenerate` 重算锁；未手改锁文件；新锁 lock-version 2.1，content-hash `40d4d314f817c459fbbbdd8160ff6cd4968ddb64b16e6071bdb1804391abc4de`，SHA-256 `f62424e29d3b2390f4dd95370788a870c621cbc8940092f85664871ea28b15b6`。完整依赖差异表见 `docs/releases/c-plus-dependency-diff.md`。
+  - 解析来源：项目主镜像 `https://pypi.tuna.tsinghua.edu.cn/simple/`；未使用第三方任意源、未关闭证书校验。目标包均有 3.14 兼容发行文件；slimeface 仅锁定在可选 face 组，安装 main/dev/gui 不触发其轮子需求。
+- 平台 / Python / 依赖锁摘要：Windows x64；3.14.11 常规 GIL；Poetry 2.5.3；插件 poetry-dynamic-versioning 1.10.2。
+- 验收命令与退出码：
+  - `poetry check --lock`：退出码 0（仅 Poetry 2.5.3 对旧式 `tool.poetry` 元数据的弃用警告，无锁不一致）。
+  - 最小安装（干净 `.audit/cplus-v03/env314-main`，`poetry install --only main`）：退出码 0；`python -m javsp -h` 退出码 0；`PySide6/pytest/slimeface/cx_Freeze/flake8` 均不存在；`pip check` 无损坏依赖；核心模块导入成功；日志 `.audit/cplus-v03/install-main.log`、`main-cli-help.log`。
+  - 空缓存最小安装（`POETRY_CACHE_DIR=.audit/cplus-v03/empty-cache`，干净 `.audit/cplus-v03/env314-main-nocache`）：退出码 0；安装前后锁 SHA-256 一致；日志 `install-main-nocache.log`。
+  - 桌面/开发安装（干净 `.audit/cplus-v03/env314`，`poetry install --with dev,gui`）：退出码 0；GUI/打包/图像/解析模块导入成功；安装前后锁 SHA-256 一致；日志 `install-dev-gui.log`。
+  - 正式环境测试：44 项复查/迁移子集 44 passed（`.audit/cplus-v03/review44-314.log`）；全量 367 passed、0 warnings、76.61s、退出码 0（`.audit/cplus-v03/full-314.log`、`full-314.xml`）。
+- 警告归因：安装期仅出现 `freeze_core` 轮子内含 `__pycache__` 被 Poetry 跳过的第三方打包警告（cx_Freeze 8.8.0 依赖，不影响功能）；测试期 0 警告；`poetry check` 的元数据弃用提示来自 Poetry 2.5.3，非锁或依赖失败。
+- 文件与数据库核对：锁文件未被安装改写；未修改任何数据库或媒体；未使用旧临时实验环境借包。
+- 未测环境、风险与阻塞：Linux/macOS 安装与打包在 V08/V09 记录；真实 CI 缓存与 Docker 构建待 V08。
+- 下一张可执行卡：V05、V06。
