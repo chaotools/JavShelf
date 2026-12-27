@@ -2,6 +2,16 @@
 
 ## [Unreleased](https://github.com/Yuukiy/Javsp/compare/v1.8...HEAD)
 
+### C+ 阶段（CPython 3.14.11 与交付加固）
+- 统一解释器为 CPython 3.14.11 常规 GIL 64 位构建；精确约束、`.python-version`、`tools/check_runtime.py` 发布前检查；Poetry 2.5.3 重建锁并验证最小/桌面安装。
+- R02b：发布后、逐文件记账前仅 intent 的大视频同 inode 改写转入 `needs_review`，禁用自动确认并保留文件。
+- R05b：批量改名执行/回滚逐项复核源身份与目标空闲；仅还原可证明归属且原路径空闲的文件，准确返回 `partial`/`unrecovered`/`review_paths`。
+- V04：`slimeface` 移入可选 `face` 组，区分模块缺失/DLL 失败/模型异常/无脸/成功并输出可见提示与回落原因；3.14.11 无兼容轮子，真实人脸检测不可用/未测。
+- V05：等价替换 `os.path.commonprefix` 字符前缀，补齐分片矩阵与中文路径在默认编码/UTF-8 双模式对照。
+- V06/V07：加固 CLI/GUI 冻结打包（动态模块/资源/运行库清单）；EXE 专项覆盖五轮标题/缓存/镜像刷新、缺图、补图与演员维护幂等、高版本任务库拒绝、缺模块反例与 GUI 离屏清理。
+- V08：工作流与 Docker 两阶段对齐 CPython 3.14.11（固定工具链、缓存隔离、`macos-15-intel`、V07 发布门槛、联网测试禁止 skip 计通过）；Docker 容器因本机无 Docker/Registry 阻塞未实测。
+- 详细记录见 `docs/releases/phase-c-plus.md`、`docs/development-log-c-plus.md`；未打标签、未上传发布产物。
+
 ### Added
 - 添加无码和字幕的水印 [#73](https://github.com/Yuukiy/JavSP/commit/eaedc84049597eaab1ba064229f9b5bcf38aa504)
 - 支持刮削剧照 [#176](https://github.com/Yuukiy/JavSP/issues/176)

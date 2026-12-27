@@ -92,3 +92,18 @@
 - 演员显示名修改会写 `backups/actors/<plan_id>/` 的 NFO 前置备份并记录到 `plans(kind='actor_rename')`，可用 `undo_actor_display_rename` 恢复显示名、关系与锁定值；目录改名独立确认，不随显示名修改自动发生。
 - FFprobe 只读探测结果按分片/文件身份与探测版本缓存在 `media_streams`；缺 FFprobe 时明确降级，超时/取消会终止子进程。重复检测全程只读，硬链接合并且不重复计算空间。
 - Jellyfin 命名模板为可选预览/确认改名能力（`naming_profile: jellyfin`），共享 NFO 冲突与路径过长会阻止应用；默认仍为 `default`。
+
+## 8. 阶段 C+ 恢复与回切顺序（CPython 3.14.11）
+
+C+ 在保留阶段 B/C 全部数据保护语义的基础上，明确以下停写、核对、备份、隔离还原、媒体比对与单写者恢复顺序。详细验收与阻塞见 [阶段 C+ 发布说明](./releases/phase-c-plus.md)。
+
+1. **停写**：停止所有 JavSP CLI/GUI、维护计划、自动化任务与外部整理脚本，不再执行 `--action apply/resume/undo-plan` 或普通整理。
+2. **核对未决动作**：运行 `python -m javsp -c config.yml --action history --json`，检查 `needs_review`、`recovery_required`、`intent`/`published` 文件变更与复核路径；保留 `backups/`、`staging/` 与当前文件现场，不删除、不覆盖外部替换物。
+3. **备份**：保存当前 `library.db`（连同 `-wal/-shm`）、`cache.db`、`backups/`、`staging/`、`config.yml` 的一致副本，记录当前提交、锁文件摘要与候选产物校验值。
+4. **隔离还原（区分两种回切）**：
+   - **解释器回切（3.14.11 → 3.12.16 同业务代码）**：使用保留的 3.12 隔离环境在独立目录打开备份副本核对（v4 库可直接读取，`user_version=4`、`integrity_check=ok`、外键检查为空、中文/锁定字段/动作记录保留），确认后再切回 3.12 写者；不修改唯一副本。
+   - **回切到 B 版（v3）**：禁止原地降 schema 或用 B 版直接打开 v4 库（会抛出 `SchemaTooNewError`，副本保持不变）。必须使用升级时生成并校验的 `backups/library-v3-*.db` 快照，复制到**独立空状态目录**作为 `library.db`，由 B 版仅打开/核对 `user_version=3` 与 `integrity_check=ok` 后再运行；快照只包含迁移时点数据，不能自动撤销升级后的媒体变化。
+5. **核对媒体差异**：按 `actions/file_changes`、动作历史与目录清单比对相对路径、文件摘要、分片归属与事件；对已移动/改名/替换文件人工核对或使用受控撤销，不以数据库快照覆盖媒体。
+6. **恢复单一写者**：确认无未决冲突后只启动一个写入者；恢复对账幂等，已确认动作不会重复产生 `action_committed`/`action_recovered_committed`。现有提交锁为进程内按库根 `RLock`，不阻止外部程序或其他进程写入，跨进程/服务化前需另设单写者约束。
+
+C+ 额外保护：`after_publish` 与逐文件记账之间仅 `intent` 的大视频同 inode 改写会转入 `needs_review` 并保留文件；批量改名执行/回滚逐项复核身份，目标被替换、源被占用或目标消失均记入 `unrecovered` 并返回 `partial`/`review_paths`；旧记录缺身份字段、跨卷缺摘要不自动确认。

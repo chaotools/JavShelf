@@ -151,3 +151,9 @@ JAVSP_EXE_DIR=dist JAVSP_REQUIRE_EXE=1 poetry run pytest -q unittest/test_exe.py
 - 缓存连接有界释放、缓存目录归属保护、按字节容量核算；临时失败缓存不覆盖有效结果、超时旧线程不回写。
 - 普通整理与维护共用提交记录；发布前写意图、逐文件记账、中断后重启只确认一次。字段决策证据、演员中心（显示名/目录改名分别确认并可撤销）、FFprobe 只读探测与只读重复检测已提供。
 - 详细说明、验收证据、性能对照与回切步骤见 [docs/releases/phase-c.md](docs/releases/phase-c.md) 与 [docs/development-log-c.md](docs/development-log-c.md)；新增离线基准场景 `--scenario c_stage_quality`。
+
+## 阶段 C+：CPython 3.14.11 与交付加固（V01–V10）
+
+- 解释器统一为 CPython 3.14.11 常规 GIL 构建，Poetry 2.5.3 / poetry-dynamic-versioning 1.10.2，正式锁见 `poetry.lock`。
+- 恢复与批量改名保护：发布后未记账的大视频改写转入复核；批量改名执行/回滚逐项身份复核并返回 `partial`/`unrecovered`；`slimeface` 移入可选 `face` 组并明确提示/回落默认裁剪。
+- 冻结打包、EXE 业务专项、GitHub Actions 与 Docker 两阶段已对齐 3.14.11；详细验收结果、未测阻塞与回切步骤见 [docs/releases/phase-c-plus.md](docs/releases/phase-c-plus.md) 与 [docs/development-log-c-plus.md](docs/development-log-c-plus.md)。
