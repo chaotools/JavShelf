@@ -12,7 +12,7 @@
 
 ![License](https://img.shields.io/github/license/Yuukiy/JavSP)
 [![LICENSE](https://img.shields.io/badge/license-Anti%20996-blue.svg)](https://github.com/996icu/996.ICU/blob/master/LICENSE)
-![Python 3.10](https://img.shields.io/badge/python-3.10-green.svg)
+![Python 3.14.11](https://img.shields.io/badge/python-3.14.11-green.svg)
 [![Crawlers test](https://img.shields.io/github/actions/workflow/status/Yuukiy/JavSP/test-web-funcs.yml?label=crawlers%20test)](https://github.com/Yuukiy/JavSP/actions/workflows/test-web-funcs.yml)
 [![Latest release](https://img.shields.io/github/v/release/Yuukiy/JavSP)](https://github.com/Yuukiy/JavSP/releases/latest)
 [![996.icu](https://img.shields.io/badge/link-996.icu-red.svg)](https://996.icu)
@@ -42,6 +42,35 @@
 如果你之前使用的是config.ini，请重新配置JavSP，或者通过[这个脚本](./tools/config_migration.py)来将其迁移到最新的config.yml。
 
 ## [安装并运行JavSP](https://github.com/Yuukiy/JavSP/wiki/%E5%AE%89%E8%A3%85%E5%B9%B6%E8%BF%90%E8%A1%8CJavSP)
+
+## 开发环境（CPython 3.14.11）
+
+- 解释器固定为 **CPython 3.14.11 常规 GIL 64 位构建**（见 `pyproject.toml` 与 `.python-version`）；旧 Python 仅用于隔离对照与回切。
+- 工具版本：Poetry 2.5.3、poetry-dynamic-versioning 1.10.2；依赖锁见 `poetry.lock`，差异见 [docs/releases/c-plus-dependency-diff.md](docs/releases/c-plus-dependency-diff.md)。
+- 最小运行环境与桌面开发环境分别安装：
+
+```bash
+poetry install --only main
+poetry run python -m javsp -h
+poetry install --with dev,gui
+poetry run python tools/check_runtime.py
+```
+
+- 离线回归（`QT_QPA_PLATFORM=offscreen`）：
+
+```bash
+poetry run pytest -q unittest/test_avid.py unittest/test_file.py unittest/test_func.py unittest/test_lib.py unittest/test_rescrape.py unittest/test_javsp_review.py unittest/test_javsp_followup.py unittest/test_javsp_commit_safety.py unittest/test_javsp_round4.py unittest/test_javsp_round5.py unittest/offline -ra
+```
+
+- Windows 冻结打包（使用 3.14.11 环境，输出到新的空目录）：
+
+```bash
+poetry run python setup.py build_exe -b dist
+JAVSP_EXE_DIR=dist JAVSP_REQUIRE_EXE=1 poetry run pytest -q unittest/test_exe.py -ra
+```
+
+- 人脸裁剪扩展 `slimeface` 为可选 `face` 组（`poetry install --with face`），不进入最小/开发/GUI 安装集；当前 3.14.11 无兼容轮子，启用时输出提示并回退默认裁剪（见 `docs/development-log-c-plus.md` V04）。
+- 容器镜像两阶段均基于 `python:3.14.11-slim`，仅安装 main 依赖，入口 `/app/.venv/bin/javsp`，媒体目录为 `/video`；状态目录通过挂载（如 `-v javsp-state:/root/.local/share/JavSP`）持久化。
 
 ## 使用
 

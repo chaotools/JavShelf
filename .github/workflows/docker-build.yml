@@ -13,8 +13,97 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build-and-push:
+  verify-image:
+    name: Build and verify image (CPython 3.14.11, no network)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v4
+      with:
+        # Fetch all history and tags for poetry-dynamic-versioning
+        fetch-depth: 0
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Build image for verification (never pushes)
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: ./docker/Dockerfile
+        platforms: linux/amd64
+        push: false
+        load: true
+        tags: javsp-ci:verify
+
+    - name: Verify interpreter and production dependency set inside container
+      run: |
+        docker run --rm --network none --entrypoint /app/.venv/bin/python javsp-ci:verify -c "import sys,sysconfig,sqlite3,importlib.util as u; print(sys.version); print(sys.executable, sqlite3.sqlite_version); assert sys.version_info[:3] == (3, 14, 11) and not sysconfig.get_config_var('Py_GIL_DISABLED'); assert not any(u.find_spec(m) for m in ('PySide6','pytest','slimeface','cx_Freeze')); import javsp.config, javsp.cropper, javsp.library.naming; print('production imports ok')"
+        docker run --rm --network none --entrypoint /app/.venv/bin/javsp javsp-ci:verify -h
+
+    - name: Verify no-network mounted task and persistent state
+      run: |
+        set -euo pipefail
+        tmp="$RUNNER_TEMP/javsp-docker"
+        rm -rf "$tmp"
+        mkdir -p "$tmp/library/输入 目录/ABC-123" "$tmp/mirror" "$tmp/state"
+        printf 'docker-video' > "$tmp/library/输入 目录/ABC-123/FC2-1879420.mp4"
+        docker run --rm --network none --entrypoint /app/.venv/bin/python \
+          -v "$tmp:/work" javsp-ci:verify - <<'PY'
+        import pathlib, yaml
+        from PIL import Image
+        base = pathlib.Path('/work')
+        mirror = base / 'mirror'
+        Image.new('RGB', (160, 120), (40, 110, 180)).save(mirror / 'cover.jpg', format='JPEG')
+        html = (
+            '<html><head><meta charset="utf-8"></head><body><div class="col-sm-8">'
+            '<h3>DockerTitle</h3>'
+            '<h5><strong>影片评分</strong>85</h5>'
+            '<h5><strong>资源参数</strong>无码</h5>'
+            '<h5><strong>卖家信息</strong><a>shop</a></h5>'
+            '<h5><strong>女优名字</strong><a>Actor</a></h5>'
+            '<ul class="slides"><li><img src="cover.jpg"></li></ul></div></body></html>'
+        )
+        (mirror / 'FC2-1879420.html').write_text(html, encoding='utf-8')
+        cfg = yaml.safe_load(pathlib.Path('/app/config.yml').read_text(encoding='utf-8'))
+        cfg['scanner'].update(input_directory='/video', manual=False, minimum_size=0,
+                              only_ids=[], skip_nfo_dir=True)
+        cfg['crawler']['selection'] = {
+            key: (['fc2fan'] if key == 'fc2' else [])
+            for key in cfg['crawler']['selection']
+        }
+        cfg['crawler'].update(fc2fan_local_path='/mirror', sleep_after_scraping='PT0S')
+        cfg['translator']['engine'] = None
+        cfg['storage'].update(cache_enabled=False, cache_refresh=False, state_dir='/state')
+        cfg['network'].update(proxy_server=None, proxy_free={}, retry=1, timeout='PT5S')
+        cfg['other'].update(workers=1, update_actor_thumbs=False)
+        cfg['maintenance'].update(min_free_mib=0)
+        (base / 'config.yml').write_text(
+            yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding='utf-8')
+        PY
+        docker run --rm --network none \
+          -v "$tmp/library:/video" \
+          -v "$tmp/mirror:/mirror:ro" \
+          -v "$tmp/state:/state" \
+          -v "$tmp/config.yml:/config.yml:ro" \
+          javsp-ci:verify -c /config.yml > "$tmp/run.log" 2>&1
+        test -s "$tmp/run.log"
+        test -f "$tmp/library/#整理完成/Actor/[FC2-1879420] DockerTitle/movie.nfo"
+        test -f "$tmp/library/#整理完成/Actor/[FC2-1879420] DockerTitle/poster.jpg"
+        test -f "$tmp/state/library.db"
+        docker run --rm --network none --entrypoint /app/.venv/bin/python \
+          -v "$tmp/state:/state:ro" javsp-ci:verify -c "import sqlite3; c=sqlite3.connect('/state/library.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert c.execute('PRAGMA user_version').fetchone()[0]==4; print('state db ok')"
+
+  build-and-push:
+    name: Build and push Docker image
+    needs: verify-image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
 
     steps:
     - name: Check out code
@@ -41,6 +130,7 @@ jobs:
       with:
         context: .
         file: ./docker/Dockerfile
+        platforms: linux/amd64
         push: ${{ github.event_name != 'pull_request' }}
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}

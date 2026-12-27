@@ -1,6 +1,6 @@
 # This is a basic workflow to help you get started with Actions
 
-name: Cx_Freeze
+name: Cx_Freeze (CPython 3.14.11)
 
 # Controls when the workflow will run
 on:
@@ -15,19 +15,23 @@ on:
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+env:
+  POETRY_CACHE_DIR: ${{ github.workspace }}/.poetry-cache
+  EXPECTED_PYTHON: '3.14.11'
+  POETRY_VERSION: '2.5.3'
+  DYNAMIC_VERSIONING_VERSION: '1.10.2'
+
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    name: Build binaries on ${{ matrix.os }}
+    name: Build binaries on ${{ matrix.os }} (CPython 3.14.11)
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-13]
+        # macos-15-intel 为 Intel x64（原 Intel 旧 runner 已退役），不静默切换到 arm64
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v4
         with:
           submodules: 'true'
@@ -35,32 +39,65 @@ jobs:
       - name: Fetch tags
         run: git fetch --prune --unshallow --tags
 
-      - name: Install poetry
-        run: pipx install poetry
-
-      - name: Setup Python 3.10
+      - name: Setup CPython 3.14.11 (x64)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
-          cache: 'poetry'
+          python-version: '3.14.11'
+          architecture: x64
 
-      - name: Setup dynamic versioning
-        run: poetry self add poetry-dynamic-versioning
+      - name: Cache Poetry (OS / arch / interpreter / lock isolated)
+        uses: actions/cache@v4
+        with:
+          path: .poetry-cache
+          key: poetry-${{ runner.os }}-${{ runner.arch }}-cpython-${{ env.EXPECTED_PYTHON }}-${{ hashFiles('poetry.lock') }}
+
+      - name: Install Poetry ${{ env.POETRY_VERSION }}
+        run: pipx install poetry==${{ env.POETRY_VERSION }}
+
+      - name: Setup dynamic versioning ${{ env.DYNAMIC_VERSIONING_VERSION }}
+        run: poetry self add poetry-dynamic-versioning==${{ env.DYNAMIC_VERSIONING_VERSION }}
+
+      - name: Select CPython 3.14.11 for Poetry project
+        run: poetry env use python
 
       - name: Install dependencies
+        run: poetry install --with dev,gui
+
+      - name: Verify CPython 3.14.11 runtime used by Poetry
         run: |
-          poetry install --with dev,gui
+          poetry run python -VV
+          poetry run python tools/check_runtime.py
+          poetry run python -c "import sys,sysconfig,platform; print(sys.executable, sys.version_info[:3], platform.machine(), sysconfig.get_config_var('Py_GIL_DISABLED')); assert sys.version_info[:3] == (3, 14, 11) and not sysconfig.get_config_var('Py_GIL_DISABLED')"
 
-      - name: Build with Cx_Freeze
-        run: poetry run python setup.py build_exe -b dist
+      - name: Build with Cx_Freeze in clean output directory
+        run: |
+          poetry run python -c "import shutil; shutil.rmtree('dist', ignore_errors=True)"
+          poetry run python setup.py build_exe -b dist
 
-      - name: Set VERSION variable for windows
+      - name: Packaged business tests (Windows, V07)
+        if: runner.os == 'Windows'
+        env:
+          JAVSP_EXE_DIR: dist
+          JAVSP_REQUIRE_EXE: '1'
+          QT_QPA_PLATFORM: offscreen
+        run: poetry run pytest -q unittest/test_exe.py -ra --junitxml=exe-results.xml
+
+      - name: Upload EXE test results
+        if: ${{ runner.os == 'Windows' && always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: JavSP-exe-test-results-${{ matrix.os }}
+          path: exe-results.xml
+          if-no-files-found: ignore
+
+      - name: Set VERSION variable
         shell: bash
         run: |
           echo "VERSION=`poetry run python tools/version.py`" >> $GITHUB_ENV
 
       - name: Upload build artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: JavSP-${{ env.VERSION }}-${{ matrix.os }}
+          name: JavSP-${{ env.VERSION }}-${{ matrix.os }}-py${{ env.EXPECTED_PYTHON }}
           path: dist

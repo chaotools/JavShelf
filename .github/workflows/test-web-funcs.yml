@@ -1,7 +1,7 @@
 # This workflow will install Python dependencies, run tests and lint with a single version of Python
 # For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
 
-name: "Unit Test: web-based functions"
+name: "Unit Test: web-based functions (CPython 3.14.11)"
 
 on:
   push:
@@ -13,13 +13,22 @@ on:
   schedule:
   # Web crawlers might be outdated because of website updating, so run periodically to follow the changes
   - cron: '9 9 * * 3,6,0'
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+
+env:
+  POETRY_CACHE_DIR: ${{ github.workspace }}/.poetry-cache
+  EXPECTED_PYTHON: '3.14.11'
+  POETRY_VERSION: '2.5.3'
+  DYNAMIC_VERSIONING_VERSION: '1.10.2'
 
 jobs:
   test-web-crawlers:
 
-    runs-on: windows-latest
+    name: Network crawler tests on ${{ matrix.os }} (CPython 3.14.11)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest]
     env:
       PYTHONIOENCODING: "utf-8"
       PYTEST_ADDOPTS: "-rA --color=yes --tb=long --showlocals"
@@ -29,34 +38,76 @@ jobs:
       with:
         submodules: 'true'
 
-    - name: Install poetry
-      run: pipx install poetry
-
-    - name: Setup Python 3.10
+    - name: Setup CPython 3.14.11 (x64)
       uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
-        cache: 'poetry'
-    - name: Setup dynamic versioning
-      run: poetry self add poetry-dynamic-versioning
+        python-version: '3.14.11'
+        architecture: x64
+
+    - name: Cache Poetry (OS / arch / interpreter / lock isolated)
+      uses: actions/cache@v4
+      with:
+        path: .poetry-cache
+        key: poetry-${{ runner.os }}-${{ runner.arch }}-cpython-${{ env.EXPECTED_PYTHON }}-${{ hashFiles('poetry.lock') }}
+
+    - name: Install Poetry ${{ env.POETRY_VERSION }}
+      run: pipx install poetry==${{ env.POETRY_VERSION }}
+
+    - name: Setup dynamic versioning ${{ env.DYNAMIC_VERSIONING_VERSION }}
+      run: poetry self add poetry-dynamic-versioning==${{ env.DYNAMIC_VERSIONING_VERSION }}
+
+    - name: Select CPython 3.14.11 for Poetry project
+      run: poetry env use python
+
     - name: Install dependencies
+      run: poetry install --with dev
+
+    - name: Verify CPython 3.14.11 runtime used by Poetry
       run: |
-        poetry install
+        poetry run python -VV
+        poetry run python tools/check_runtime.py
+        poetry run python -c "import sys,sysconfig,platform; print(sys.executable, sys.version_info[:3], platform.machine(), sysconfig.get_config_var('Py_GIL_DISABLED')); assert sys.version_info[:3] == (3, 14, 11) and not sysconfig.get_config_var('Py_GIL_DISABLED')"
+
     - name: Switch code page
       run: |
         chcp 65001
     - name: Public IP
       id: ip
       uses: haythem/public-ip@v1.3
-    - name: Test proxyfree.py
+
+    - name: Test network crawlers (missing network/timeouts fail, not skip)
+      env:
+        # 清空后 test_crawlers.py 不再把超时/站点阻断/网络不可用转成 skip，而是真实失败
+        GITHUB_ACTIONS: ""
+      run: poetry run pytest unittest/test_proxyfree.py unittest/test_crawlers.py -ra --junitxml=web-results.xml
+
+    - name: Verify network tests actually executed (no skipped/empty pass)
+      if: ${{ always() }}
+      shell: bash
       run: |
-        poetry run pytest unittest/test_proxyfree.py
-    - name: Test web crawlers
-      run: |
-        poetry run pytest unittest/test_crawlers.py
-    - name: Upload log as artifact
+        poetry run python - <<'PY'
+        import pathlib, sys, xml.etree.ElementTree as ET
+        report = pathlib.Path('web-results.xml')
+        if not report.is_file():
+            print('web-results.xml 未生成：联网测试未执行，不能视为通过')
+            sys.exit(1)
+        suites = list(ET.parse(report).getroot().iter('testsuite'))
+        tests = sum(int(s.get('tests', 0)) for s in suites)
+        failures = sum(int(s.get('failures', 0)) for s in suites)
+        errors = sum(int(s.get('errors', 0)) for s in suites)
+        skipped = sum(int(s.get('skipped', 0)) for s in suites)
+        print(f'network tests: tests={tests} failures={failures} errors={errors} skipped={skipped}')
+        if tests == 0 or failures or errors or skipped:
+            print('联网测试存在跳过/失败/错误或未执行，不标记为通过')
+            sys.exit(1)
+        PY
+
+    - name: Upload log and test report
       uses: actions/upload-artifact@v4
       if: ${{ always() }}
       with:
         name: JavSP-web-funcs.log
-        path: javspn/JavSP.log
+        path: |
+          JavSP.log
+          web-results.xml
+        if-no-files-found: ignore

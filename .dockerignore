@@ -1,6 +1,45 @@
-**/__pycache__/
+# 本地虚拟环境与开发工具
+.venv/
+venv/
+env/
+ENV/
+.env
+.envrc
+.poetry-cache/
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# 本地构建与旧产物
+build/
+dist/
+dist_new/
+dist_fixed/
+*.egg-info/
+*.spec
+JavSP.egg-info/
+
+# 测试数据与本地状态/日志
+unittest/
+TMP_*/
+.audit/
+.workbuddy/
+local_ai/
+JavSP.log
+**/*.log
+*.jsonl
+*.cache.json
+失败列表.json
+
+# 编辑器/CI 元数据
 .github/
 .idea/
 .vscode/
 .devcontainer/
-**/*.log
+**/__pycache__/
+*.py[cod]

@@ -201,3 +201,27 @@
 - 文件与数据库核对：五轮共享临时 `library.db` 保持 v4、完整性 ok；每轮仅 1 条已确认 ingest 动作且无恢复确认事件；未触碰用户真实配置/数据库/媒体。
 - 未测环境、风险与阻塞：真实桌面 GUI 鼠标/键盘完整交互仍列 V09 待验收；Linux/macOS 产物在 V08/V09 记录；CI 发布任务需在 V08 中接入 `JAVSP_EXE_DIR=dist` 与 `JAVSP_REQUIRE_EXE=1` 且仅在本轮构建成功后执行。
 - 下一张可执行卡：V08。
+
+## V08 对齐 GitHub Actions 与 Docker 构建
+
+- 状态：源码与工作流已完成；Docker 镜像构建/容器运行**阻塞未实测**（本机无 Docker/Podman，Docker Hub/Registry 经当前网络返回 502），已记录复跑命令与缺口
+- 基线提交 / 当前变更集：`003b4b6` → 本卡提交 / `.github/workflows/cx_freeze.yml`、`test-basic-funcs.yml`、`test-web-funcs.yml`、`docker-build.yml`、`docker/Dockerfile`、`.dockerignore`、`README.md`、本文档
+- 此前行为与复现：三个工作流使用 Python 3.10、未固定 Poetry/插件版本、缓存键未显式隔离、打包矩阵含已退役 `macos-13`、Windows 构建后未跑 V07；联网测试把超时/站点阻断转成 skip 后仍显示成功；Dockerfile 两阶段为 `python:3.12-slim` 且安装全部依赖组；`.dockerignore` 仅排除少量文件；README 徽章仍为 Python 3.10。
+- 本次变更及兼容取舍：
+  - **cx_freeze.yml**：工作流/任务/步骤显示名更新为 CPython 3.14.11；`setup-python@v5` 固定 `python-version: '3.14.11'`、`architecture: x64`；显式 `actions/cache@v4` 键 `poetry-${runner.os}-${runner.arch}-cpython-3.14.11-${hashFiles('poetry.lock')}` 并统一 `POETRY_CACHE_DIR`；固定 Poetry 2.5.3 与 poetry-dynamic-versioning 1.10.2；`poetry env use python` 后安装并执行 `tools/check_runtime.py` 与三段版本/`Py_GIL_DISABLED` 断言；矩阵改为 `[ubuntu-latest, windows-latest, macos-15-intel]`（经 GitHub 文档核验 `macos-15-intel` 为 Intel x64，`macos-13` 已退役，未静默切 arm64）；构建前清空 `dist`，Windows 构建后以 `JAVSP_EXE_DIR=dist`、`JAVSP_REQUIRE_EXE=1` 执行 `unittest/test_exe.py`，失败则跳过构建产物上传；上传产物名含 Python 版本，EXE 测试报告单独归档。
+  - **test-basic-funcs.yml**：同样升级至 3.14.11/Poetry 2.5.3/插件 1.10.2/显式缓存键/运行时断言；安装 `--with dev,gui` 并设置 `QT_QPA_PLATFORM=offscreen`；离线回归合并为一次全量套件（含新增 C+ 用例）并输出 `offline-results.xml`；修复日志上传路径为 `JavSP.log`。
+  - **test-web-funcs.yml**：同样升级运行时与工具链；联网测试步骤显式设置 `GITHUB_ACTIONS: ""`，使 `test_crawlers.py` 不再把超时/网络不可用/站点阻断转为 skip；新增 JUnit 严格校验步骤：报告缺失、tests=0、failures/errors/skipped 任一非零即失败，明确不把缺网络/未执行标为通过；仍保留 schedule/push/PR/dispatch 触发。
+  - **docker/Dockerfile**：builder 与 runner 两阶段统一 `python:3.14.11-slim`（`AS` 规范）；builder 断言 3.14.11 常规 GIL、安装 git、固定 Poetry 2.5.3、`poetry-dynamic-versioning==1.10.2`、`poetry install --only main`，并在构建内断言无 PySide6/pytest/slimeface/cx_Freeze、`javsp` 核心模块可导入、`python -m javsp -h` 可运行；保留 `.git` 供动态版本插件计算版本，安装后删除 `/app/.git`；保留 `ENTRYPOINT ["/app/.venv/bin/javsp"]` 与 `CMD ["-i", "/video"]`。
+  - **.dockerignore**：排除 `.venv/venv/env/.env/.envrc/.poetry-cache/.pytest_cache/.mypy_cache/.coverage/build/dist/dist_new/dist_fixed/*.egg-info/unittest/TMP_*/.audit/.workbuddy/local_ai/日志与 JSONL/失败列表/编辑器与 `.github` 等，保留 `.git`、`config.yml`、`data/`、`image/`、`poetry.lock` 等动态版本插件与运行资源所需上下文。
+  - **docker-build.yml**：拆分为 `verify-image`（构建本地 `javsp-ci:verify` 不推送、`platforms: linux/amd64`，无网络检查容器解释器/依赖集合/`javsp -h`，并挂载临时 `/video`、`/mirror`、`/state`、`/config.yml` 执行无网络本地 fc2fan 整理，校验 NFO/poster/状态 `library.db` v4 完整性）与 `build-and-push`（`needs: verify-image`，验证失败不进入推送；保留既有 `push: github.event_name != 'pull_request'` 条件与 tags）。
+  - **README.md**：Python 徽章更新为 3.14.11；新增“开发环境（CPython 3.14.11）”说明最小/开发安装、运行时检查、离线回归、冻结打包与 V07 命令、可选 face 组限制、Docker 3.14.11-slim 与 `/video`/状态挂载说明；历史发布说明保留原版本。
+- 平台 / Python / 依赖锁摘要：Windows x64 本机；CI 工作流覆盖 ubuntu-latest/windows-latest/macos-15-intel 构建与 windows-latest 离线/联网测试；未改依赖锁。
+- 验收检查与结果：
+  - 四个工作流 YAML 解析通过：`.audit/cplus-v08/checks.log`；活动文件无 `3.10`、`python:3.12`、`macos-13` 旧引用（`grep` 返回 none）。
+  - GitHub 官方文档核验 `macos-15-intel` 为可用 Intel x64 runner，`macos-13` 已不在列表。
+  - 本机无 `docker`/`podman`，Docker Hub/Registry 请求返回 `CONNECT tunnel failed, response 502`（`checks.log`），因此镜像 tag 摘要、冷缓存镜像构建、容器内实际运行与无网络临时挂载任务均**未实测/阻塞**，不计为通过。
+- 未测环境、风险与阻塞：
+  - Docker 阻塞：需在具备 Docker 守护进程且可访问镜像仓库的环境执行 `docker buildx build --platform linux/amd64 -f docker/Dockerfile -t javsp-ci:verify --load .`，再按 `docker-build.yml` 中 `verify-image` 步骤复跑容器解释器/无网络任务/状态库校验；并核实 `python:3.14.11-slim` 标签与摘要（本机当前无法访问 registry 核验）。
+  - 远端 GitHub Actions 未触发（未经授权不推送/不触发发布；用户后续授权仅本地 `git push`，不触发 workflow 运行）；三个工作流在真实 runner 上的执行结果待 CI 首次运行记录。
+  - `docker-build.yml` 推送任务仍保留原 push 条件；本次未执行任何远端构建或推送。
+- 下一张可执行卡：V09。

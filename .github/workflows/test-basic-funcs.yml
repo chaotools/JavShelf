@@ -1,7 +1,7 @@
 # This workflow will install Python dependencies, run tests and lint with a single version of Python
 # For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
 
-name: "Unit Test: basic functions"
+name: "Unit Test: basic functions (CPython 3.14.11)"
 
 on:
   push:
@@ -10,13 +10,19 @@ on:
   pull_request:
     branches:
     - master
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+
+env:
+  POETRY_CACHE_DIR: ${{ github.workspace }}/.poetry-cache
+  EXPECTED_PYTHON: '3.14.11'
+  POETRY_VERSION: '2.5.3'
+  DYNAMIC_VERSIONING_VERSION: '1.10.2'
+  QT_QPA_PLATFORM: offscreen
 
 jobs:
   test-basic-funcs:
 
-    name: Test basic funcs on ${{ matrix.os }}
+    name: Test basic funcs on ${{ matrix.os }} (CPython 3.14.11)
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -27,28 +33,46 @@ jobs:
       with:
         submodules: 'true'
 
-    - name: Install poetry
-      run: pipx install poetry
-
-    - name: Setup Python 3.10
+    - name: Setup CPython 3.14.11 (x64)
       uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
-        cache: 'poetry'
-    - name: Setup dynamic versioning
-      run: poetry self add poetry-dynamic-versioning
+        python-version: '3.14.11'
+        architecture: x64
+
+    - name: Cache Poetry (OS / arch / interpreter / lock isolated)
+      uses: actions/cache@v4
+      with:
+        path: .poetry-cache
+        key: poetry-${{ runner.os }}-${{ runner.arch }}-cpython-${{ env.EXPECTED_PYTHON }}-${{ hashFiles('poetry.lock') }}
+
+    - name: Install Poetry ${{ env.POETRY_VERSION }}
+      run: pipx install poetry==${{ env.POETRY_VERSION }}
+
+    - name: Setup dynamic versioning ${{ env.DYNAMIC_VERSIONING_VERSION }}
+      run: poetry self add poetry-dynamic-versioning==${{ env.DYNAMIC_VERSIONING_VERSION }}
+
+    - name: Select CPython 3.14.11 for Poetry project
+      run: poetry env use python
+
     - name: Install dependencies
+      run: poetry install --with dev,gui
+
+    - name: Verify CPython 3.14.11 runtime used by Poetry
       run: |
-        poetry install --with dev,gui
-    - name: Test basic functions and regression
+        poetry run python -VV
+        poetry run python tools/check_runtime.py
+        poetry run python -c "import sys,sysconfig,platform; print(sys.executable, sys.version_info[:3], platform.machine(), sysconfig.get_config_var('Py_GIL_DISABLED')); assert sys.version_info[:3] == (3, 14, 11) and not sysconfig.get_config_var('Py_GIL_DISABLED')"
+
+    - name: Offline regression and Phase C/C+ suites
       run: |
-        poetry run pytest unittest/test_avid.py unittest/test_file.py unittest/test_func.py unittest/test_lib.py unittest/test_rescrape.py unittest/test_javsp_review.py unittest/test_javsp_followup.py unittest/test_javsp_commit_safety.py unittest/test_javsp_round4.py unittest/test_javsp_round5.py unittest/offline
-    - name: Phase C quality suites
-      run: |
-        poetry run pytest unittest/offline/test_phase_a_review.py unittest/offline/test_c02_bounded_cache.py unittest/offline/test_c03_cache_generation.py unittest/offline/test_c04_commit_boundary.py unittest/offline/test_c05_pipeline_limits.py unittest/offline/test_c06_translation_dispatch.py unittest/offline/test_c07_matcher_fallback.py unittest/offline/test_c08_actor_registry.py unittest/offline/test_c09_media_probe.py unittest/offline/test_c10_naming_profiles.py unittest/offline/test_c11_phase_c_release.py
-    - name: Upload log as artifact
+        poetry run pytest -q unittest/test_avid.py unittest/test_file.py unittest/test_func.py unittest/test_lib.py unittest/test_rescrape.py unittest/test_javsp_review.py unittest/test_javsp_followup.py unittest/test_javsp_commit_safety.py unittest/test_javsp_round4.py unittest/test_javsp_round5.py unittest/offline -ra --junitxml=offline-results.xml
+
+    - name: Upload log and test report
       uses: actions/upload-artifact@v4
       if: ${{ always() }}
       with:
         name: JavSP-basic-funcs-${{ matrix.os }}.log
-        path: javspn/JavSP.log
+        path: |
+          JavSP.log
+          offline-results.xml
+        if-no-files-found: ignore
