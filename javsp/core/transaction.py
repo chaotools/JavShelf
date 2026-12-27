@@ -108,8 +108,12 @@ class TaskContext:
     failpoint: Any = None
     commit_hook: Any = None
     owns_db: bool = False
+    crop_report_keys: set = field(default_factory=set, compare=False, repr=False)
+    crop_report_lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     def close(self):
+        with self.crop_report_lock:
+            self.crop_report_keys.clear()
         if self.owns_db and self.db is not None:
             try:
                 self.db.close()

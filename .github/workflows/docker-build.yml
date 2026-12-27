@@ -51,7 +51,7 @@ jobs:
         rm -rf "$tmp"
         mkdir -p "$tmp/library/输入 目录/ABC-123" "$tmp/mirror" "$tmp/state"
         printf 'docker-video' > "$tmp/library/输入 目录/ABC-123/FC2-1879420.mp4"
-        docker run --rm --network none --entrypoint /app/.venv/bin/python \
+        docker run --rm -i --network none --entrypoint /app/.venv/bin/python \
           -v "$tmp:/work" javsp-ci:verify - <<'PY'
         import pathlib, yaml
         from PIL import Image
@@ -84,20 +84,44 @@ jobs:
         (base / 'config.yml').write_text(
             yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding='utf-8')
         PY
-        docker run --rm --network none \
-          -v "$tmp/library:/video" \
-          -v "$tmp/mirror:/mirror:ro" \
-          -v "$tmp/state:/state" \
-          -v "$tmp/config.yml:/config.yml:ro" \
-          javsp-ci:verify -c /config.yml > "$tmp/run.log" 2>&1
+        test -s "$tmp/config.yml"
+        test -s "$tmp/mirror/FC2-1879420.html"
+        test -s "$tmp/mirror/cover.jpg"
+        run_library() {
+          docker run --rm --network none \
+            -v "$tmp/library:/video" \
+            -v "$tmp/mirror:/mirror:ro" \
+            -v "$tmp/state:/state" \
+            -v "$tmp/config.yml:/config.yml:ro" \
+            javsp-ci:verify -c /config.yml
+        }
+        run_library > "$tmp/run.log" 2>&1
         test -s "$tmp/run.log"
         test -f "$tmp/library/#整理完成/Actor/[FC2-1879420] DockerTitle/movie.nfo"
         test -f "$tmp/library/#整理完成/Actor/[FC2-1879420] DockerTitle/poster.jpg"
         test -f "$tmp/state/library.db"
+        # A second container sees the same volumes and no unprocessed input.
+        rc=0
+        run_library > "$tmp/rescan.log" 2>&1 || rc=$?
+        test "$rc" -eq 1
+        grep -Fq '未找到影片文件' "$tmp/rescan.log"
         docker run --rm --network none --entrypoint /app/.venv/bin/python \
-          -v "$tmp/state:/state:ro" javsp-ci:verify -c "import sqlite3; c=sqlite3.connect('/state/library.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert c.execute('PRAGMA user_version').fetchone()[0]==4; print('state db ok')"
+          -v "$tmp/state:/state:ro" javsp-ci:verify -c "import sqlite3; c=sqlite3.connect('/state/library.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert c.execute('PRAGMA user_version').fetchone()[0]==4; assert c.execute('SELECT COUNT(*) FROM actions WHERE status=?', ('committed',)).fetchone()[0]==1; print('state db ok')"
+
+    - name: Save verified image for tagged releases
+      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      run: docker save javsp-ci:verify -o "$RUNNER_TEMP/verified.tar"
+
+    - uses: actions/upload-artifact@v4
+      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      with:
+        name: verified-image
+        path: ${{ runner.temp }}/verified.tar
+        retention-days: 1
+        if-no-files-found: error
 
   build-and-push:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     name: Build and push Docker image
     needs: verify-image
     runs-on: ubuntu-latest
@@ -125,12 +149,18 @@ jobs:
       with:
         images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
-    - name: Build and push Docker image
-      uses: docker/build-push-action@v5
+    - uses: actions/download-artifact@v4
       with:
-        context: .
-        file: ./docker/Dockerfile
-        platforms: linux/amd64
-        push: ${{ github.event_name != 'pull_request' }}
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
+        name: verified-image
+        path: ${{ runner.temp }}
+
+    - name: Push verified image
+      env:
+        IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+      run: |
+        set -euo pipefail
+        docker load -i "$RUNNER_TEMP/verified.tar"
+        while IFS= read -r tag; do
+          docker tag javsp-ci:verify "$tag"
+          docker push "$tag"
+        done <<< "$IMAGE_TAGS"

@@ -1,4 +1,5 @@
 import logging
+import threading
 
 from javsp.config import SlimefaceEngine
 from javsp.cropper.interface import (
@@ -8,24 +9,23 @@ from javsp.cropper.interface import (
     DefaultCropper,
 )
 
-_REPORT_STATE = {'scope': object(), 'keys': set()}
+_PROCESS_KEYS = set()
+_PROCESS_LOCK = threading.Lock()
 
 
-def _current_report_scope():
-    try:
-        from javsp.core.transaction import current_task
-        task = current_task()
-        if task is not None:
-            return ('task', task.run_id)
-    except Exception:
-        pass
-    return ('process', 'default')
+def _report_state():
+    from javsp.core.transaction import current_task
+    task = current_task()
+    if task is not None:
+        return task.crop_report_keys, task.crop_report_lock
+    return _PROCESS_KEYS, _PROCESS_LOCK
 
 
 def reset_crop_report_state():
-    """清空同一任务内的引擎提示去重状态（供测试/新会话使用）。"""
-    _REPORT_STATE['scope'] = object()
-    _REPORT_STATE['keys'] = set()
+    """清空当前任务的提示记录，无任务时清空进程级记录。"""
+    keys, lock = _report_state()
+    with lock:
+        keys.clear()
 
 
 def report_crop_outcome(report: CropReport | None, logger=None) -> bool:
@@ -34,16 +34,14 @@ def report_crop_outcome(report: CropReport | None, logger=None) -> bool:
         return False
     key = (report.requested_engine, report.actual_engine, report.status,
            report.reason, report.detail if report.reason == 'model_error' else None)
-    scope = _current_report_scope()
-    if _REPORT_STATE['scope'] != scope:
-        _REPORT_STATE['scope'] = scope
-        _REPORT_STATE['keys'] = set()
-    if key in _REPORT_STATE['keys']:
-        return False
-    _REPORT_STATE['keys'].add(key)
     message = report.message()
     if not message:
         return False
+    keys, lock = _report_state()
+    with lock:
+        if key in keys:
+            return False
+        keys.add(key)
     target = logger or logging.getLogger('javsp.cropper')
     if report.status == 'ok' and report.actual_engine == report.requested_engine:
         target.info(message)

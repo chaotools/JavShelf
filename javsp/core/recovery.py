@@ -76,56 +76,30 @@ def _rename_identity_matches(row):
         return False
     if not fp.get('exists'):
         return False
-    size = expected.get('size')
-    if size is None and after.get('size') is not None:
-        size = after.get('size')
-    if size is None and before.get('size') is not None:
-        size = before.get('size')
-    if size is not None and fp.get('size') != int(size):
+    evidence = (expected, before, after)
+    sizes = [item['size'] for item in evidence if item.get('size') is not None]
+    hashes = [item['sha256'] for item in evidence if item.get('sha256')]
+    if not hashes and not sizes:
+        return False
+    if any(type(size) is not int or size != fp.get('size') for size in sizes):
+        return False
+    if any(digest != fp.get('sha256') for digest in hashes):
+        return False
+    if any(item.get('mtime_ns') is not None and item['mtime_ns'] != fp.get('mtime_ns')
+           for item in evidence):
         return False
     if after:
         if after.get('file_key') and fp.get('file_key') != after.get('file_key'):
             return False
-        if after.get('mtime_ns') is not None and fp.get('mtime_ns') != after.get('mtime_ns'):
+        if after.get('sha256') or expected.get('sha256'):
+            return True
+        return bool(after.get('file_key') and after.get('mtime_ns') is not None and sizes)
+    if before.get('file_key') and fp.get('file_key'):
+        if before.get('mtime_ns') is None:
             return False
-        if after.get('sha256'):
-            return fp.get('sha256') == after.get('sha256')
-        if expected.get('sha256'):
-            return fp.get('sha256') == expected.get('sha256')
-        # 大文件无全量摘要：发布后记录的物理身份、大小与修改时间需同时可核对
-        return bool(after.get('file_key') and fp.get('file_key') == after.get('file_key')
-                    and after.get('mtime_ns') is not None)
-    if before:
-        before_key = before.get('file_key')
-        current_key = fp.get('file_key')
-        if before_key and current_key:
-            if before_key == current_key:
-                # 同盘移动/硬链接：物理身份不变，但仍须核对大小、修改时间与可用摘要，
-                # 防止发布后、记账前对同一 inode 的原地改写被当成已验证文件。
-                if before.get('mtime_ns') is None:
-                    return False
-                if fp.get('mtime_ns') != before.get('mtime_ns'):
-                    return False
-                if before.get('sha256'):
-                    return fp.get('sha256') == before.get('sha256')
-                if expected.get('sha256'):
-                    return fp.get('sha256') == expected.get('sha256')
-                return True
-            # 跨盘复制：身份改变，需大小、修改时间与可用摘要均一致；缺少摘要时不确认
-            if before.get('mtime_ns') is None or fp.get('mtime_ns') != before.get('mtime_ns'):
-                return False
-            if expected.get('mtime_ns') is not None and fp.get('mtime_ns') != expected.get('mtime_ns'):
-                return False
-            if before.get('sha256') and fp.get('sha256') is not None:
-                return fp.get('sha256') == before.get('sha256')
-            if expected.get('sha256') and fp.get('sha256') is not None:
-                return fp.get('sha256') == expected.get('sha256')
-            return False
-        if before.get('sha256') and fp.get('sha256') is not None:
-            return fp.get('sha256') == before.get('sha256')
-    if expected.get('sha256'):
-        return fp.get('sha256') == expected.get('sha256')
-    return False
+        # 跨盘复制改变物理身份，必须有可核对的内容摘要。
+        return before['file_key'] == fp['file_key'] or bool(hashes)
+    return bool(hashes)
 
 
 def _classify_change(change):
