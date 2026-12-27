@@ -180,3 +180,24 @@
 - 回切：旧 `dist_fixed/` 与旧 3.12 环境保留；新产物位于独立目录，未覆盖旧构建；构建需 3.14.11 环境与正式锁，不依赖个人 PATH 或旧 dist（V07 将强制校验构建目录路径）。
 - 未测环境、风险与阻塞：真实桌面 GUI 交互、干净无 Python 机器、Linux/macOS 产物待 V08/V09；Qt 可选模块缺失告警不影响已实测的 CLI 业务与 GUI 离屏启动。
 - 下一张可执行卡：V07。
+
+## V07 让打包后的实际业务进入自动测试
+
+- 状态：完成
+- 基线提交 / 当前变更集：`2cc83df` → 本卡提交 / `unittest/test_exe.py`、`unittest/offline/test_cplus_v07_gui.py`、本文档
+- 此前行为与复现：原 `test_exe.py` 仅运行 `-h`，且优先查找旧 `dist_fixed/JavSP.exe`，会掩盖真实业务打包回归；没有五轮整理、缺图/高版本库/缺模块反例与 GUI 清理验证。
+- 本次变更及兼容取舍：
+  - `unittest/test_exe.py` 重写：构建目录必须由 `JAVSP_EXE_DIR` 显式传入并校验 `JavSP.exe` 与 `JavSP-GUI.exe` 路径，不再回退 `dist_fixed`；发布任务设置 `JAVSP_REQUIRE_EXE=1` 时缺少产物直接失败，普通源码环境未指定目录时明确 skip 并说明原因。
+  - 子进程统一使用干净环境（最小 PATH/临时 `LOCALAPPDATA`/`APPDATA`/`TEMP`/`USERPROFILE`，移除 `PYTHONPATH`/`PYTHONHOME`/`VIRTUAL_ENV`/`POETRY*`/`PYTHONUTF8`）与独立临时工作目录，避免开发虚拟环境或用户真实状态干扰；所有 fixture 在临时目录生成，不访问真实站点/翻译模型。
+  - 五轮业务：临时本地 fc2fan 镜像（第一/二/三轮镜像路径含中文）、假媒体（中文内容字节）、PIL 合成封面/剧照、独立 YAML（基于仓库旧配置结构）。轮次结果标题按夹具为 **First、First、First、Second、Second**：R1 旧配置缓存关闭；R2 开启缓存冷未命中；R3 同路径镜像标题改为 Changed 但命中缓存仍为 First；R4 切换镜像 Second + `cache_refresh: true`；R5 新镜像热缓存命中 Second。每轮校验退出码 0、输出目录名、视频字节、NFO 标题/uniqueid/演员、movie.json 标题、poster 可解码且尺寸 84×120、SQLite v4 `integrity_check=ok`、`actions` 全部 `committed/ingest` 且每轮仅新增一次 `action_committed`（无 `action_recovered_committed`）、`file_published` 每轮 5 条、CLI JSONL 恰好一次 `run_finished/succeeded` 及缓存 hit/miss 字段。
+  - 故障与边界：缺图/坏图（cover 非图片）退出非 0、源视频字节保留、正式目录零新增；仅补缺失剧照两轮幂等（3 张有效图片、字节不变、无 `.part`、第二轮成功 0 部）；演员头像维护更新 NFO `<thumb>` 且第二次为“头像链接已是最新”、NFO 字节不变；高版本任务库（`user_version=99`）退出非 0、源视频保留、正式目录零新增、库版本与完整性不变。
+  - 缺模块反例：将本轮构建硬链接复制为隔离测试产物，仅删除 `lib/javsp/web/fc2fan.pyc`；`-h` 仍退出 0，完整业务整理退出非 0、源视频保留、正式目录零新增，证明帮助页通过不能掩盖业务打包缺失；原构建目录不受影响。
+  - GUI：冻结 `JavSP-GUI.exe` 在 `QT_QPA_PLATFORM=offscreen` 下启动 2.5 秒后存活、终止后无遗留 `JavSP.exe`/`JavSP-GUI.exe` 进程；另新增源码 GUI 离屏测试 `test_cplus_v07_gui.py`，实际通过 `MainWindow._on_start()` 生成独立配置、启动 CLI 子进程完成本地整理，验证输出文件、状态回到 idle、临时配置/错误日志清理且无失败项。
+- 平台 / Python / 依赖锁摘要：Windows x64；3.14.11 正式锁环境 + 本轮 3.14.11 冻结产物；未改依赖锁。
+- 验收命令与退出码：
+  - `JAVSP_EXE_DIR=C:/JavSP-cplus/dist314-cplus JAVSP_REQUIRE_EXE=1 pytest -v unittest/test_exe.py`（C: 工作目录执行）：**9 passed**, 26.87s，退出码 0；日志 `.audit/cplus-v07/exe-run-v.log`、JUnit `.audit/cplus-v07/exe-results.xml`。
+  - `pytest -q unittest/offline/test_cplus_v07_gui.py`：**1 passed**, 2.40s，退出码 0；日志 `.audit/cplus-v07/gui-source-test.log`。
+  - 策略验证（包含在 9 项内）：未设置产物目录时 `1 skipped` 且说明 `JAVSP_EXE_DIR`；发布模式缺失产物时退出非 0 且失败信息为“打包产物缺失”。
+- 文件与数据库核对：五轮共享临时 `library.db` 保持 v4、完整性 ok；每轮仅 1 条已确认 ingest 动作且无恢复确认事件；未触碰用户真实配置/数据库/媒体。
+- 未测环境、风险与阻塞：真实桌面 GUI 鼠标/键盘完整交互仍列 V09 待验收；Linux/macOS 产物在 V08/V09 记录；CI 发布任务需在 V08 中接入 `JAVSP_EXE_DIR=dist` 与 `JAVSP_REQUIRE_EXE=1` 且仅在本轮构建成功后执行。
+- 下一张可执行卡：V08。
