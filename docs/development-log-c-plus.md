@@ -155,3 +155,28 @@
 - 弃用来源：项目代码仅 `javsp/file.py:43` 一处 `os.path.commonprefix`，已等价替换；3.14 正式环境下 V05 与 `test_file.py` 在 `-W default` 下 0 警告；3.12 对照警告来自 tqdm/pydantic 上游库，未做全局屏蔽。
 - 未测环境、风险与阻塞：真实外部程序（FFprobe 等）输出编码按实际系统处理，未在本机做真实媒体探测（见 V09）；编码切换未改变任何文件字节或产生重复移动。
 - 下一张可执行卡：V06。
+
+## V06 加固 CLI 与 GUI 冻结打包
+
+- 状态：完成（源码与冻结构建；完整桌面交互保留 V09 待验收）
+- 基线提交 / 当前变更集：`c6ea604` → 本卡提交 / `setup.py`、本文档
+- 此前行为与复现：`setup.py` 仅动态枚举 `javsp/web/*.py` 与 `pendulum`，未显式覆盖 `javsp.crawler.strategy`、维护/执行器/恢复/调度与裁剪适配器；未限制构建解释器；未携带 MSVC 运行库；资源缺失无构建期检查；旧 `dist_fixed` 仍被 `test_exe.py` 优先命中（V07 修复）。
+- 本次变更及兼容取舍：
+  - `setup.py` 构建期强制 CPython 3.14.11 常规 GIL（否则退出非 0）；资源 `config.yml`、`data/`、`image/` 缺失立即失败。
+  - 显式包含 `javsp.web.*` 全站点解析器、`javsp.crawler.strategy`、`javsp.core.*`（pipeline/scheduler/recovery/transaction 等）、`javsp.library.*`（maintenance/executor/repair/actors/duplicates 等）、`javsp.services.*`、`javsp.storage.*` 及迁移、`javsp.cropper.slimeface_crop` 适配器；`excludes` 排除 `unittest/pytest/_pytest/slimeface`（不打包可选人脸库本体）。
+  - 保留 `JavSP` 与 `JavSP-GUI` 双入口、图标、`config.yml/data/image` 资源与 pywin32 `pywintypes314.dll`/`pythoncom314.dll` 复制；启用 `include_msvcr=True` 携带 VC 运行库；Qt 平台插件由 cx_Freeze PySide6 hook 带入（`platforms/qwindows.dll`、`qoffscreen.dll` 等）。
+- 构建环境与产物：
+  - 解释器：`.audit/cplus-v03/env314`（CPython 3.14.11 常规 GIL，Poetry 2.5.3 正式锁环境），cx_Freeze 8.8.0，动态版本 javsp 1.8.106。
+  - 命令：`python setup.py build_exe -b .audit/cplus-v06/dist`（空输出目录，实际落在 C: 以缓解 D: 空间不足，工作区通过目录联接访问）；退出码 0。
+  - 产物大小 304.9 MiB；`JavSP.exe` SHA-256 `db8a948e9a5f0aa7cc59029194212aa2c2f2d0885ea23361496af60c084a6c27`；`JavSP-GUI.exe` SHA-256 `200d038599a770f2309943a324d0bed566a1ea5645a7f595e30a917d83215a18`。
+  - 必需文件清单（29 项，全部存在）：双 exe、`config.yml`、`data/`、`image/`、`lib/library.zip`、`sqlite3.dll`、`_sqlite3.pyd`、javsp 关键 pyc（__main__/gui/crawler.strategy/web.fc2fan/web.javdb/core.transaction/library.maintenance/library.executor/cropper.slimeface_crop/storage.migrations.library）、Qt6Core/Gui/Widgets、`platforms/qwindows.dll`、`platforms/qoffscreen.dll`、`python314.dll`、`vcruntime140.dll`、pywin32 DLL。完整哈希见 `.audit/cplus-v06/manifest.json`。
+- 缺失告警归因（构建日志 `.audit/cplus-v06/build.log`）：
+  - 缺失模块均为上游可选功能或明确排除项：IPython/ipywidgets/matplotlib/pandas/numpy（tqdm 可选集成）、OpenSSL/bcrypt/brotli/chardet/h2/socks/simplejson（requests/urllib3 可选）、envwrap/jaraco/pycparser 表/time_machine（上游可选或测试）、`slimeface`（可选人脸引擎，V04 已解耦，禁用不影响启动）。
+  - 缺失依赖均为可选 Qt 模块/插件（Qt6Pdf/Quick3D/VirtualKeyboard/WebEngine 等未使用）与系统/第三方可选 DLL（WINSPOOL、api-ms-win-* 系统 API 集、LIBPQ/fbclient 等）；未发现业务必需模块或 DLL 缺失。
+- 验收命令与结果：
+  - 冻结 CLI 复制至含中文与空格的安装目录 `C:/JavSP-cplus/中文 空格 安装\JavSP 候选`，在不同工作目录 `C:/JavSP-cplus/smoke-v06/其他 工作目录` 运行 `JavSP.exe -h`：退出码 0，中文帮助正常。
+  - 显式指定中文空格配置 `-c C:/JavSP-cplus/smoke-v06/配置 文件.yml` 执行一次本地 fc2fan 镜像任务：退出码 0；输出 `#整理完成/Actor/[FC2-1879420] First/{FC2-1879420.mp4,movie.nfo,movie.json,poster.jpg,fanart.jpg}`，SQLite cache v3 / library v4 迁移成功，图像解码/写入成功，抓取器动态导入成功。日志 `.audit/cplus-v06/smoke-v06` 与 `run.log`。
+  - 冻结 GUI 以 `QT_QPA_PLATFORM=offscreen` 从不同工作目录启动，3 秒后进程存活、可正常终止；记录 `.audit/cplus-v06/gui-smoke.log`。真实桌面完整交互（选择配置并点击开始）保留 V09 待验收项；GUI 的本地任务启动路径将在 V07 源码离屏专项中验证。
+- 回切：旧 `dist_fixed/` 与旧 3.12 环境保留；新产物位于独立目录，未覆盖旧构建；构建需 3.14.11 环境与正式锁，不依赖个人 PATH 或旧 dist（V07 将强制校验构建目录路径）。
+- 未测环境、风险与阻塞：真实桌面 GUI 交互、干净无 Python 机器、Linux/macOS 产物待 V08/V09；Qt 可选模块缺失告警不影响已实测的 CLI 业务与 GUI 离屏启动。
+- 下一张可执行卡：V07。
